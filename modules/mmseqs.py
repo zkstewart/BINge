@@ -1,8 +1,9 @@
-import os, sys, subprocess
+import os, sys
 from hashlib import sha256
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from validation import touch_ok
+from external import run_program
 
 class MM_DB:
     '''
@@ -141,12 +142,7 @@ class MM_DB:
         
         # Run DB generation
         print("# MMseqs2 DB generation with: " + " ".join(cmd))
-        run_makedb = subprocess.Popen(" ".join(cmd), shell = True,
-                                      stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        makedbout, makedberr = run_makedb.communicate()
-        if makedberr.decode("utf-8") != "":
-            raise Exception(f"MMseqs2 database generation of '{self.fasta}' failed with error:\n" +
-                            makedberr.decode("utf-8"))
+        run_program(cmd, f"MMseqs2 database generation of '{self.fasta}'")
         
         # Create successful completion output flag
         touch_ok(self.db_ok)
@@ -168,12 +164,7 @@ class MM_DB:
         
         # Run query index
         print("# MMseqs2 DB indexing with: " + " ".join(cmd))
-        run_index = subprocess.Popen(" ".join(cmd), shell = True,
-                                     stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        indexout, indexerr = run_index.communicate()
-        if indexerr.decode("utf-8") != "":
-                raise Exception(f"MMseqs2 indexing of '{self.db}' failed with error:\n" + 
-                                indexerr.decode("utf-8"))
+        run_program(cmd, f"MMseqs2 indexing of '{self.db}'")
         
         # Create successful completion output flag
         touch_ok(self.index_ok)
@@ -399,12 +390,7 @@ class MMseqs:
         # Run MMseqs search
         if not os.path.isfile(tmpSearchOK):
             print("# MMseqs2 searching with: " + " ".join(cmd))
-            run_search = subprocess.Popen(" ".join(cmd), shell = True,
-                                          stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-            searchout, searcherr = run_search.communicate()
-            if searcherr.decode("utf-8") != '':
-                raise Exception("MMseqs2 search produced error:\n" + 
-                                searcherr.decode("utf-8"))
+            run_program(cmd, "MMseqs2 search")
             touch_ok(tmpSearchOK)
         
         # Format tabulation command
@@ -415,12 +401,7 @@ class MMseqs:
         
         # Run MMseqs2 convertalis
         print("# Generating MMseqs2 tabular output with: " + " ".join(cmd))
-        run_table = subprocess.Popen(" ".join(cmd), shell = True,
-                                     stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        tableout, tablerr = run_table.communicate()
-        if tablerr.decode("utf-8") != '':
-            raise Exception("MMseqs2 convertalis produced error:\n" + 
-                            tablerr.decode("utf-8"))
+        run_program(cmd, "MMseqs2 convertalis")
         touch_ok(outFile)
         
         # Clean up temporary search outputs
@@ -662,12 +643,7 @@ class MM_Linclust(MM_Clust):
         
         # Clustering
         print("# Running linclust with: " + " ".join(cmd))
-        run_linclust = subprocess.Popen(" ".join(cmd), shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        linclustout, linclusterr = run_linclust.communicate()
-        if linclusterr.decode("utf-8") != '':
-            raise Exception('Linclust error text below\n' +
-                            linclusterr.decode("utf-8"))
+        run_program(cmd, "MMseqs2 linclust")
         touch_ok(self.db_ok)
     
     def tabulate(self, outputFileName):
@@ -687,12 +663,7 @@ class MM_Linclust(MM_Clust):
         
         # Tabulation
         print("# Running table generation with: " + " ".join(cmd))
-        run_tabulate = subprocess.Popen(" ".join(cmd), shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        tableout, tableerr = run_tabulate.communicate()
-        if tableerr.decode("utf-8") != '':
-            raise Exception('Linclust tabulation text below\n' +
-                            tableerr.decode("utf-8"))
+        run_program(cmd, "MMseqs2 cluster tabulation")
         touch_ok(outputFileName)
     
     def clean_all(self):
@@ -792,12 +763,7 @@ class MM_Cascade(MM_Clust):
         
         # Clustering
         print("# Running cascaded clustering with: " + " ".join(cmd))
-        run_cluster = subprocess.Popen(" ".join(cmd), shell = True,
-                                       stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        clustout, clusterr = run_cluster.communicate()
-        if clusterr.decode("utf-8") != '':
-            raise Exception('Cascaded clustering error text below\n' +
-                            clusterr.decode("utf-8"))
+        run_program(cmd, "MMseqs2 cascaded clustering")
         touch_ok(self.db_ok)
     
     def tabulate(self, outputFileName):
@@ -817,12 +783,7 @@ class MM_Cascade(MM_Clust):
         
         # Tabulation
         print("# Running table generation with: " + " ".join(cmd))
-        run_tabulate = subprocess.Popen(" ".join(cmd), shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        tableout, tableerr = run_tabulate.communicate()
-        if tableerr.decode("utf-8") != '':
-            raise Exception('Cascaded clustering tabulation text below\n' +
-                            tableerr.decode("utf-8"))
+        run_program(cmd, "MMseqs2 cluster tabulation")
         touch_ok(outputFileName)
     
     def clean_all(self):

@@ -1,4 +1,7 @@
-import os, shutil, subprocess, platform
+import os, sys, shutil, platform
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from external import run_program
 
 class CDHIT:
     '''
@@ -306,16 +309,7 @@ class CDHIT:
                "-aS", self.shorter_cov_pct, "-aL", self.longer_cov_pct, "-M", self.mem,
                "-T", self.threads, "-d", self.description_length]))
         
-        if platform.system() != "Windows":
-            run_cdhit = subprocess.Popen(" ".join(cmd), shell = True,
-                                         stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        else:
-            run_cdhit = subprocess.Popen(cmd, shell = True,
-                                         stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        
-        cdout, cderr = run_cdhit.communicate()
-        if cderr.decode("utf-8") != '':
-            raise Exception('CD-HIT Error text below' + str(cderr.decode("utf-8")))
+        run_program(cmd, "CD-HIT", windowsShell=True)
         
         return cmd
     

@@ -1,10 +1,11 @@
-import os, sys, re, subprocess, platform
+import os, sys, re, subprocess
 from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from fasta_handling import remove_sequence_from_fasta
 from thread_workers import BasicProcess
 from validation import touch_ok
+from external import run_program
 
 class DirectoryNotFoundError(Exception):
     pass
@@ -181,30 +182,23 @@ class GMAP:
             outFile -- a string indicating the location to write the output file to. File must not already exist!
         '''
         # Format command
-        if self.query.endswith(".gz"):
-            cmd = ["zcat", self.query, "|"]
-        else:
-            cmd = ["cat", self.query, "|"]
-        cmd.extend([
+        cmd = [
             self.gmapExe, "-D", os.path.dirname(self.db), "-d", os.path.basename(self.db),
-            "-f", str(self.outputFormat), "-n", str(self.npaths), "-x", str(self.chimeraMargin),
-            "-B", str(self.batch), "-t", str(self.threads),
+            "-f", self.outputFormat, "-n", self.npaths, "-x", self.chimeraMargin,
+            "-B", self.batch, "-t", self.threads,
             f"--max-intronlength-middle={self.maxIntronLengthMiddle}",
-            f"--max-intronlength-ends={self.maxIntronLengthEnds}",
-            ">", outFile
-        ])
+            f"--max-intronlength-ends={self.maxIntronLengthEnds}"
+        ]
         
         # Perform GMAP search
-        if platform.system() != "Windows":
-            run_gmap = subprocess.Popen(" ".join(cmd), shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
+        if self.query.endswith(".gz"):
+            with subprocess.Popen(["zcat", self.query], stdout=subprocess.PIPE) as zcat:
+                run_program(cmd, "GMAP search", stdin=zcat.stdout, stdout=outFile)
+            if zcat.returncode != 0:
+                raise Exception(f"GMAP search failed since '{self.query}' could not be decompressed")
         else:
-            run_gmap = subprocess.Popen(cmd, shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        gmapout, gmaperr = run_gmap.communicate()
-        if "queries/sec)" not in gmaperr.decode("utf-8"):
-            raise Exception('GMAP searching error text below\n' +
-                            gmaperr.decode("utf-8"))
+            with open(self.query, "rb") as fileIn:
+                run_program(cmd, "GMAP search", stdin=fileIn, stdout=outFile)
 
 def build_index(buildExe, fastaFile, dbDirectory):
     '''
@@ -223,18 +217,7 @@ def build_index(buildExe, fastaFile, dbDirectory):
     cmd.append(fastaFile)
     
     # Run indexing
-    if platform.system() != "Windows":
-        run_index = subprocess.Popen(" ".join(cmd), shell = True,
-                                     stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-    else:
-        run_index = subprocess.Popen(cmd, shell = True,
-                                     stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-    indexout, indexerr = run_index.communicate()
-    
-    # Raise exception if final part of stderr from successful run isn't found
-    indexerr = indexerr.decode("utf-8")
-    if (not "Writing localdb sarrays" in indexerr) and (not indexerr.rstrip("\r\n ").endswith("Done")):
-        raise Exception('GMAP indexing error text below\n' + indexerr)
+    run_program(cmd, "GMAP indexing")
 
 def auto_gmapping(targetGenomes, annotatedGenomes, transcriptomes, mappingDir, gmapDir, threads):
     '''
