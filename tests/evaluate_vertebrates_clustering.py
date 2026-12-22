@@ -7,15 +7,17 @@
 # homolog groups.
 
 import os, argparse, sys, re
-import networkx as nx
-from sklearn.metrics.cluster import adjusted_rand_score, rand_score, \
-    normalized_mutual_info_score, adjusted_mutual_info_score
+import numpy as np
+from collections import Counter
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from modules.validation import validate_cluster_file
-from modules.parsing import BINge_Results
 from utilities.evaluate_clustering import validate_cluster_tsv_file, \
-    parse_mmseqs_clusters, parse_orthofinder_clusters, parse_sonicparanoid_clusters
+    parse_mmseqs_clusters, parse_orthofinder_clusters, parse_sonicparanoid_clusters, \
+    parse_binge_clusters, flip_clusters, open_text_file, check_sequence_counts, \
+    score_clusters, warn_if_uninformative, write_scores, print_scores
 
 # Define functions
 def validate_args(args):
@@ -49,11 +51,13 @@ def validate_args(args):
             raise ValueError("The input file was not validated as a BINge file!")
     elif args.clusterer == "mmseqs":
         isTSV = validate_cluster_tsv_file(args.clusterFile)
-    elif args.clusterer == "orthofinder":
+    elif args.clusterer == "orthofinder" or args.clusterer == "sonicparanoid":
         if args.orthofinderName is None or args.orthofinderName == []:
-            raise ValueError("You must specify --orthofinderName when using '-p orthofinder'")
+            raise ValueError("You must specify --orthofinderName when using '-p orthofinder' or '-p sonicparanoid'")
     else:
         raise NotImplementedError()
+    if args.sequenceFile != None and args.clusterer != "binge":
+        raise ValueError("--sequenceFile is only applicable when using '-p binge'")
 
 def parse_gff3_geneids(refseqGFF3Files):
     '''
@@ -65,8 +69,8 @@ def parse_gff3_geneids(refseqGFF3Files):
     Returns:
         idMappingDict -- a dictionary with structure like:
                     {
-                        'seqID1': 'entrezID1'
-                        'seqID2': 'entrezID2',
+                        'seqID1': 1234, # Entrez gene ID
+                        'seqID2': 5678,
                         ...
                     }
     '''
@@ -74,104 +78,45 @@ def parse_gff3_geneids(refseqGFF3Files):
     
     idMappingDict = {}
     for refseqGFF3File in refseqGFF3Files:
-        with open(refseqGFF3File, "r") as fileIn:
+        with open_text_file(refseqGFF3File) as fileIn:
             for line in fileIn:
-                if not line.startswith("#"):
+                if "\tmRNA\t" in line and not line.startswith("#"): # quickly skip most lines
                     sl = line.rstrip("\r\n ").split("\t")
                     annotType, attributes = sl[2], sl[8]
                     if annotType == "mRNA":
                         seqID = attributes.split("ID=")[1].split(";")[0]
-                        geneID = geneIDRegex.search(attributes).group(1)
+                        geneID = int(geneIDRegex.search(attributes).group(1))
                         
                         idMappingDict[seqID] = geneID
     return idMappingDict
 
-def replace_test_with_entrez(testDict, idMappingDict):
-    # Count how many occurrences there are of each Entrez ID
-    countDict = {}
-    for seqIDs in testDict.values():
-        for seqID in seqIDs:
-            entrezID = idMappingDict[seqID]
-            countDict.setdefault(entrezID, 0)
-            countDict[entrezID] += 1
-    
-    # Update any entrez IDs that are duplicated
-    fixedIDs = {}
-    for clustNum, seqIDs in testDict.items():
-        newClust = []
-        for seqID in seqIDs:
-            # Get the entrez ID for this sequence
-            entrezID = idMappingDict[seqID]
-            
-            # Fix the ID if it is duplicated
-            if countDict[entrezID] > 1:
-                fixedIDs.setdefault(entrezID, 0)
-                fixedIDs[entrezID] += 1
-                
-                newClust.append(f"{entrezID}_{fixedIDs[entrezID]}")
-            else:
-                newClust.append(entrezID)
-        
-        # Store the fixed clusters
-        testDict[clustNum] = newClust
-    
-    return testDict, fixedIDs
-
-def parse_orthologs(orthologsFile, fixedIDs):
+def parse_orthologs(orthologsFile):
     '''
-    Parses a gene_orthologs file from NCBI to a dictionary structure.
+    Parses a gene_orthologs file from NCBI to find the groups of genes that are connected
+    to each other by one or more orthology relationships.
     
     Parameters:
         orthologsFile -- a string indicating the location of the gene_orthologs file.
-        fixedIDs -- a dictionary containing entrez IDs which need to be substituted with
-                    the amount of _${num} as in the value pairing.
     Returns:
-        trueDict -- a dictionary with structure like:
-                    {
-                        'seqID1': 0, # number represents cluster ID
-                        'seqID2': 1,
-                        ...
-                    }
-        numGeneClusters -- an integer representing the number of clusters in the file.
+        geneIDs -- a sorted numpy array of the Entrez gene IDs in the file.
+        groups -- a numpy array with the group number of each gene in geneIDs.
+        numGroups -- an integer representing the number of groups in the file.
     '''
-    trueDict = {}
-    numGeneClusters = -1
-    
-    with open(orthologsFile, "r") as fileIn:
-        # Get first line to check file format
-        firstLine = next(fileIn).rstrip("\r\n ")
-        
-        # Handle gene_orthologs file
-        if firstLine.startswith("#tax_id\tGeneID"):
-            graph = nx.Graph()
-            for line in fileIn:
-                sl = line.rstrip("\r\n ").split("\t")
-                geneID, otherGeneID = sl[1], sl[4]
-                
-                geneIDs = [geneID] if not geneID in fixedIDs \
-                    else [ f"{geneID}_{i+1}" for i in range(fixedIDs[geneID]) ]
-                otherGeneIDs = [otherGeneID] if not otherGeneID in fixedIDs \
-                    else [ f"{otherGeneID}_{i+1}" for i in range(fixedIDs[otherGeneID]) ]
-                
-                for gID in geneIDs:
-                    graph.add_node(gID)
-                for ogID in otherGeneIDs:
-                    graph.add_node(ogID)
-                
-                for gID in geneIDs:
-                    for ogID in otherGeneIDs:
-                        graph.add_edge(gID, ogID)
-            
-            for connectedSeqIDs in nx.connected_components(graph):
-                numGeneClusters += 1
-                for seqID in connectedSeqIDs:
-                    trueDict[seqID] = numGeneClusters
-        
-        # Raise error for unhandled file
-        else:
+    with open_text_file(orthologsFile) as fileIn:
+        # Check file format
+        if not next(fileIn, "").startswith("#tax_id\tGeneID"):
             raise ValueError("The input file does not appear to be a gene_orthologs file!")
+        
+        # Parse the GeneID and Other_GeneID columns
+        pairs = np.loadtxt(fileIn, delimiter="\t", usecols=(1, 4), dtype=np.int64, ndmin=2)
     
-    return trueDict, numGeneClusters
+    # Find groups of connected genes
+    geneIDs, indices = np.unique(pairs, return_inverse=True)
+    indices = indices.reshape(pairs.shape)
+    graph = coo_matrix((np.ones(len(pairs), dtype=bool), (indices[:, 0], indices[:, 1])),
+                       shape=(len(geneIDs), len(geneIDs)))
+    numGroups, groups = connected_components(graph, directed=False)
+    return geneIDs, groups, numGroups
 
 ## Main
 def main():
@@ -214,110 +159,61 @@ def main():
                    help="""Optionally, if you are using OrthoFinder or SonicParanoid2,
                    specify one or more names of the species you are evaluating;
                    these should be column headers in the OrthoFinder.tsv file.""")
+    p.add_argument("--sequenceFile", dest="sequenceFile",
+                   required=False,
+                   nargs="+",
+                   help="""Optionally, if you are using BINge, limit the evaluation to sequences
+                   from one or more input files; these should be values in the 'sequence_file'
+                   column e.g., 'annotations1'. This is only needed if several of your input
+                   files contain the same sequence IDs.""",
+                   default=None)
     
     args = p.parse_args()
     validate_args(args)
     
-    # Parse the cluster file
-    if args.clusterer == "binge":
-        bingeResults = BINge_Results()
-        bingeResults.parse(args.clusterFile)
-        testDict = { k:[ seqID for prefix, seqID in v ] for k,v in bingeResults } # ground truth uses bare IDs
-    elif args.clusterer == "mmseqs":
-        testDict = parse_mmseqs_clusters(args.clusterFile)
-    elif args.clusterer == "orthofinder":
-        testDict = parse_orthofinder_clusters(args.clusterFile, args.orthofinderName)
-    elif args.clusterer == "sonicparanoid":
-        testDict = parse_sonicparanoid_clusters(args.clusterFile, args.orthofinderName)
-    else:
-        raise NotImplementedError()
-    
     # Parse the RefSeq GFF3 files
     idMappingDict = parse_gff3_geneids(args.annotationGFF3)
     
-    # Drop any sequences from testDict that aren't in our idMappingDict
-    """This can enable us to perform pairwise comparison of species by
-    choosing which files to include with annotationGFF3"""
-    keysToDelete = []
-    for clustNum, seqIDs in testDict.items():
-        testDict[clustNum] = [seqID for seqID in seqIDs if seqID in idMappingDict]
-        if testDict[clustNum] == []:
-            keysToDelete.append(clustNum)
-    for key in keysToDelete:
-        del testDict[key]
-    
-    # Replace test dict IDs with Entrez IDs, handling duplicates
-    testDict, fixedIDs = replace_test_with_entrez(testDict, idMappingDict)
+    # Parse the cluster file
+    """Any sequences that aren't in our idMappingDict are dropped. This can enable us to
+    perform pairwise comparison of species by choosing which files to include with annotationGFF3"""
+    if args.clusterer == "binge":
+        testDict, _ = parse_binge_clusters(args.clusterFile, idMappingDict, args.sequenceFile)
+    else:
+        if args.clusterer == "mmseqs":
+            clusterDict = parse_mmseqs_clusters(args.clusterFile)
+        elif args.clusterer == "orthofinder":
+            clusterDict = parse_orthofinder_clusters(args.clusterFile, args.orthofinderName)
+        elif args.clusterer == "sonicparanoid":
+            clusterDict = parse_sonicparanoid_clusters(args.clusterFile, args.orthofinderName)
+        else:
+            raise NotImplementedError()
+        testDict, _ = flip_clusters(clusterDict, idMappingDict)
     
     # Parse the orthologs file
-    trueDict, numGeneClusters = parse_orthologs(args.geneOrthologsFile, fixedIDs)
+    geneIDs, groups, numGeneClusters = parse_orthologs(args.geneOrthologsFile)
+    groupDict = dict(zip(geneIDs.tolist(), groups.tolist()))
     
-    # Flip the dict around and +numGeneClusters to prevent cluster number overlap
-    testDict = {
-        seqID : clustNum+numGeneClusters+1
-        for clustNum, idList in testDict.items()
-        for seqID in idList
-    }
+    # Derive clustering labels for sequences with known orthologs
+    """Each sequence is labelled by its gene's ortholog group; hence, where a gene
+    has multiple sequences, they are all expected to cluster together"""
+    trueList, testList = [], []
+    seqsPerGene = Counter()
+    for seqID, clustNum in testDict.items():
+        geneID = idMappingDict[seqID]
+        if geneID in groupDict:
+            trueList.append(groupDict[geneID])
+            testList.append(clustNum)
+            seqsPerGene[geneID] += 1
     
-    # Drop any sequences in testDict that aren't in our trueDict
-    "Must have the exact same sequences for comparison"
-    for seqID in list(testDict.keys()):
-        if not seqID in trueDict:
-            del testDict[seqID]
-    
-    # Ensure that things are okay, erroring out if they are not
-    if len(testDict) != len(trueDict):
-        print("I wasn't able to make the cluster and GFF3 files match each other.")
-        print("Specifically, I see {0} testable mRNA features in the GFF3".format(len(trueDict)))
-        print(f"I see {len(testDict)} sequences in the cluster file (after pruning to match the GFF3)")
-        # Change behaviour depending on whether we're tolerant or not
-        if args.beTolerant:
-            # Drop any sequences in trueDict that aren't in our testDict
-            for seqID in list(trueDict.keys()):
-                if not seqID in testDict:
-                    del trueDict[seqID]
-            
-            print("--beTolerant was specified, which means I've tried to make these numbers match.")
-            print(f"I've subset testable mRNAs in the GFF3 down to {len(trueDict)} features")
-            
-            if len(trueDict) == 0:
-                print("After doing this, I now find zero (0) sequences to test.")
-                print("Either the reference GFF3 is unusual, or your cluster file doesn't match?")
-                print("Unable to continue from this point, so program will exit now.")
-                quit()
-            elif len(testDict) == len(trueDict):
-                print("These numbers now match, so I can continue the evaluation.")
-                print("But, if these numbers look odd, then something may have gone wrong.")
-            else:
-                print("These numbers still do not match, so I cannot continue with the evaluation.")
-                print("This might be a problem with your input files, or maybe I have a bug...")
-                print("If the former, fix things and try again. If the latter - sorry.")
-                quit()
-        else:
-            print("--beTolerant was not specficied; hence, unless these numbers are identical, " +
-                  "an evaluation cannot occur.")
-            print("This might be a problem with your input files, or maybe I have a bug...")
-            print("If the former, fix things and try again. If the latter - sorry.")
-            quit()
-    elif len(testDict) == 0:
-        print("I'm not sure why, but I've found zero (0) sequences to test.")
-        print("If this helps to debug, I see {0} testable mRNA features in the GFF3".format(len(trueDict)))
-        print("Either the reference GFF3 is unusual, or your cluster file doesn't match?")
-        print("Unable to continue from this point, so program will exit now.")
-        quit()
-    
-    # Derive clustering labels for comparison
-    trueList = []
-    testList = []
-    for mrnaID in trueDict.keys():
-        trueList.append(trueDict[mrnaID])
-        testList.append(testDict[mrnaID])
+    # Ensure that things are okay, exiting if they are not
+    "Genes in the orthologs file are expected to have at least one sequence in the cluster file"
+    numExpected = len(testList) + len(groupDict) - len(seqsPerGene)
+    check_sequence_counts(numExpected, len(testList), args.beTolerant)
+    warn_if_uninformative(trueList)
     
     # Score the clustering result
-    arscore = adjusted_rand_score(trueList, testList)
-    rscore = rand_score(trueList, testList)
-    nmiscore = normalized_mutual_info_score(trueList, testList)
-    amiscore = adjusted_mutual_info_score(trueList, testList)
+    scores = score_clusters(trueList, testList)
     
     # Write and print output
     with open(args.outputFileName, "w") as fileOut:
@@ -333,13 +229,8 @@ def main():
         fileOut.write(f"Number of testable mRNAs in annotation\t{len(trueList)}\n")
         fileOut.write(f"Number of testable genes in annotation\t{numGeneClusters}\n")
         fileOut.write(f"Number of predicted clusters\t{len(set(testList))}\n")
-        fileOut.write(f"Rand Index Score\t{rscore}\n")
-        fileOut.write(f"Adjusted Rand Index Score\t{arscore}\n")
-        fileOut.write(f"NMI Score\t{nmiscore}\n")
-        fileOut.write(f"AMI Score\t{amiscore}\n")
-    
-    print(f"Rand Index Score = {rscore}; Adjusted Rand Index Score = {arscore}; " + 
-          f"NMI score = {nmiscore}; AMI score = {amiscore}; see output file for more details")
+        write_scores(fileOut, scores)
+    print_scores(scores)
     
     print("Program completed successfully!")
 

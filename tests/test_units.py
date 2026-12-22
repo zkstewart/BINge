@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import os, sys, shutil, subprocess, unittest
+import os, sys, gzip, random, shutil, subprocess, unittest
 import networkx as nx
 from pathlib import Path
 
@@ -20,6 +20,8 @@ from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
 from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
     check_for_duplicates, check_for_seqid_consistency
+from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
+from tests.evaluate_vertebrates_clustering import parse_orthologs
 
 # Specify data locations
 baseDir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2280,6 +2282,119 @@ class TestSequenceKeys(unittest.TestCase):
         # Assert
         self.assertEqual(clusters, [[("annotations1", "gene1"), ("annotations2", "gene1")], [("annotations1", "gene2")]],
                          "Both 'gene1' sequences should cluster together, separately from 'gene2'")
+
+class TestEvaluation(unittest.TestCase):
+    HEADER = "#BINge clustering information file\ncluster_num\tsequence_id\tcluster_type"
+    
+    def _write(self, name, text):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, f"TestEvaluation.{name}")
+        with open(tmpFile, "w") as fileOut:
+            fileOut.write(text)
+        return tmpFile
+    
+    def test_binge_formats(self):
+        'Old and new BINge formats should be parsed equivalently'
+        # Arrange
+        rows = ["0\tg1\tbinned", "0\tg2\tbinned", "1\tg3\tunbinned", "2\tother\tunbinned"]
+        oldFile = self._write("old.tsv", "\n".join([self.HEADER] + rows))
+        newFile = self._write("new.tsv", "\n".join([self.HEADER + "\tsequence_file"] +
+                                                  [ f"{row}\tannotations1" for row in rows ]))
+        
+        # Act
+        oldResult = parse_binge_clusters(oldFile, {"g1", "g2", "g3"})
+        newResult = parse_binge_clusters(newFile, {"g1", "g2", "g3"})
+        
+        # Assert
+        self.assertEqual(oldResult, ({"g1": 0, "g2": 0, "g3": 1}, 1), "Should find 3 sequences and drop 1")
+        self.assertEqual(oldResult, newResult, "Formats should give the same result")
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(oldFile, {"g1"}, ["annotations1"]) # not possible with the old format
+    
+    def test_binge_shared_ids(self):
+        'IDs shared by files should only be an error if their clusters differ'
+        # Arrange
+        tmpFile = self._write("shared.tsv", self.HEADER + "\tsequence_file\n" +
+                              "0\tg1\tbinned\tannotations1\n0\tg1\tbinned\tgenome1\n" +
+                              "1\tg2\tbinned\tannotations1\n2\tg2\tbinned\tgenome1\n")
+        
+        # Act & Assert
+        self.assertEqual(parse_binge_clusters(tmpFile, {"g1"})[0], {"g1": 0})
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(tmpFile, {"g1", "g2"})
+        self.assertEqual(parse_binge_clusters(tmpFile, {"g1", "g2"}, ["genome1"])[0], {"g1": 0, "g2": 2})
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(tmpFile, {"g1", "g2"}, ["genome2"])
+    
+    def test_gff3_gene_clusters(self):
+        'The lightweight GFF3 parser should find the same genes as GFF3Graph, even if misnamed as not gzipped'
+        for name in ["genome1.gff3", "gmap_bad.gff3", "gmap_chimer.gff3"]:
+            # Arrange
+            gff3File = os.path.join(dataDir, name)
+            graphObj = GFF3Graph(gff3File)
+            genes = [ graphObj[geneID] for geneID in graphObj.ftypes["gene"] ]
+            expected = sorted( sorted(m.ID for m in gene.mRNA) for gene in genes if hasattr(gene, "mRNA") )
+            
+            gzFile = self._write(name, "")
+            with open(gff3File, "rb") as fileIn, gzip.open(gzFile, "wb") as fileOut:
+                fileOut.write(fileIn.read())
+            
+            for inputFile in [gff3File, gzFile]:
+                # Act
+                trueDict, numGeneClusters, _ = parse_gff3_gene_clusters(inputFile)
+                clusters = {}
+                for mrnaID, clustNum in trueDict.items():
+                    clusters.setdefault(clustNum, []).append(mrnaID)
+                
+                # Assert
+                self.assertEqual(sorted(map(sorted, clusters.values())), expected)
+                self.assertEqual(numGeneClusters, len(expected))
+    
+    def test_scores_match_sklearn(self):
+        'Scores should be the same as those from scikit-learn'
+        try:
+            from sklearn import metrics
+        except ImportError:
+            self.skipTest("scikit-learn is not installed")
+        
+        random.seed(0)
+        for n, numTrue, numTest in [(10, 3, 4), (500, 200, 150), (500, 5, 300), (2000, 1200, 3), (300, 2, 2)]:
+            # Arrange
+            trueLabels = [ random.randrange(numTrue) for _ in range(n) ]
+            testLabels = [ x if random.random() < 0.7 else random.randrange(numTest) for x in trueLabels ]
+            
+            # Act
+            scores = score_clusters(trueLabels, testLabels)
+            
+            # Assert
+            self.assertAlmostEqual(scores["RI"], metrics.rand_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["ARI"], metrics.adjusted_rand_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["NMI"], metrics.normalized_mutual_info_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["AMI"], metrics.adjusted_mutual_info_score(trueLabels, testLabels), places=9)
+    
+    def test_scores_edge_cases(self):
+        self.assertEqual(set(score_clusters([0, 0, 1], [5, 5, 3]).values()), {1.0}, "Identical clusters are perfect")
+        self.assertEqual(set(score_clusters([0, 1, 2], [2, 1, 0]).values()), {1.0}, "Identical singletons are perfect")
+        self.assertEqual(score_clusters([0, 1, 2], [0, 0, 1])["AMI"], 0.0, "Singleton truth is uninformative")
+        self.assertEqual(score_clusters([0, 0, 0], [0, 0, 1])["AMI"], 0.0, "Single cluster truth is uninformative")
+    
+    def test_parse_orthologs(self):
+        'Genes should be grouped if they are connected by any chain of orthology relationships'
+        # Arrange
+        header = "#tax_id\tGeneID\trelationship\tOther_tax_id\tOther_GeneID\n"
+        pairs = [(1, 10), (1, 20), (30, 20), (2, 11)]
+        tmpFile = self._write("orthologs", header + "".join( f"9606\t{x}\tOrtholog\t7955\t{y}\n" for x, y in pairs ))
+        
+        # Act
+        geneIDs, groups, numGroups = parse_orthologs(tmpFile)
+        groupDict = dict(zip(geneIDs.tolist(), groups.tolist()))
+        
+        # Assert
+        self.assertEqual(numGroups, 2)
+        self.assertEqual(set(groupDict), {1, 2, 10, 11, 20, 30})
+        self.assertEqual(len({ groupDict[x] for x in [1, 10, 20, 30] }), 1)
+        self.assertEqual(groupDict[2], groupDict[11])
+        self.assertNotEqual(groupDict[1], groupDict[2])
 
 if __name__ == '__main__':
     unittest.main()
