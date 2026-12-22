@@ -3,6 +3,7 @@
 - [Installation](#installation)
 - [How to use BINge](#how-to-use-binge)
   - [Running an analysis](#running-an-analysis)
+  - [Choosing an aligner](#choosing-an-aligner)
   - [Rerunning an analysis](#rerunning-an-analysis)
 - [How to cite](#how-to-cite)
 
@@ -17,7 +18,6 @@ BINge initialise -d /location/of/working/directory \
     -i /location/of/genome1.gff3,/location/of/genome1.fasta \ # .gff3 file optional for 'pre-seeding'
     --ix /location/of/transcriptome1.fasta \ # mRNA or CDS
     --ig /location/of/annotation1.gff3,/location/of/annotation1.fasta \ # extracts mRNA/CDS/protein sequences
-    --aligner minimap2 \ # optional, as this is the default; can use 'gmap' instead
     --threads 8
 
 # Cluster all sequences within the initialised directory
@@ -90,6 +90,11 @@ When running BINge, each analysis will be given its own hash code to identify it
 However, if you do not specify a `--analysis` value, all BINge functions will default to using the most recently generated results from any prerequisite steps. In practice, if you are running BINge without tweaking any optional parameters during the clustering process, you do not need to think about run identifiers or hash codes. Just use BINge and it will handle that all for you!
 
 If you are not sure what run you want to be using, try using `BINge view --analysis ...` substituting the `...` with the folder/run name of any outputs you are curious about. It will give you a complete overview of what files and parameters pertain to that analysis.
+
+## Choosing an aligner
+As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar clustering results, but minimap2 is many times faster. If you want to reproduce or add to results from an older version of BINge, use GMAP.
+
+Each working directory can only contain the alignments of one program. If you want to try the other aligner, initialise a new directory.
 
 ## Rerunning an analysis
 If you try to rerun a previously completed analysis, you might encounter an error indicating that the output file already exists. BINge does not like to overwrite existing results, so you should move, delete, or rename any results before rerunning something performed previously.
