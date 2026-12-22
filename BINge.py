@@ -192,7 +192,7 @@ def main():
     clusterLong = """BINge 'cluster' follows on from 'initialise' and performs the clustering
     analysis.
     ###
-    Note 1: BINge requires you to install GMAP or minimap2, and either MMseqs2 or CD-HIT.
+    Note 1: BINge requires you to install minimap2 (or GMAP), and either MMseqs2 or CD-HIT.
     ###
     Note 2: Sequences which do not align against the genome are considered to be "unbinned".
     These will be clustered with MMseqs2 cascaded clustering by default, which is the recommended
@@ -303,18 +303,19 @@ def main():
                          default=1)
     iparser.add_argument("--aligner", dest="aligner",
                          required=False,
-                         choices=["gmap", "minimap2"],
+                         choices=["minimap2", "gmap"],
                          help="""Optionally, specify which program to use for aligning sequences to
-                         each genome; minimap2 is much faster than GMAP, and gives similar clustering
-                         results (default='gmap')""",
-                         default="gmap")
+                         each genome; GMAP gives similar clustering results to minimap2, but is much
+                         slower (default='minimap2', or 'gmap' if you specify --gmapDir or are resuming
+                         an analysis that used it)""",
+                         default=None) # set by validate_init_args()
     iparser.add_argument("--minimap2Dir", dest="minimap2Dir",
                          required=False,
-                         help="""Optionally, if using minimap2 and it is not discoverable in your PATH,
+                         help="""Optionally, if minimap2 is not discoverable in your PATH,
                          specify the directory containing the 'minimap2' executable""")
     iparser.add_argument("--gmapDir", dest="gmapDir",
                          required=False,
-                         help="""Optionally, if GMAP is not discoverable in your PATH, specify the
+                         help="""Optionally, if using GMAP and it is not discoverable in your PATH, specify the
                          directory containing the 'gmap' and 'gmap_build' executables""")
     iparser.add_argument("--microbial", dest="isMicrobial",
                          required=False,

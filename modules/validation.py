@@ -42,6 +42,23 @@ def _validate_minimap2(args):
     elif not os.path.isfile(os.path.join(args.minimap2Dir, "minimap2")):
         raise FileNotFoundError(f"Unable to locate 'minimap2' within the directory '{args.minimap2Dir}'")
 
+def _set_aligner(args, locations):
+    '''
+    Sets the aligner to use if the user has not specified one, and validates that a resumed
+    analysis is using the same aligner. Mixing the alignments of different programs would make
+    clustering results unpredictable, and 'cluster' can resume from a previous run without
+    noticing that the alignments have changed.
+    '''
+    previousAligner = locations.aligner
+    if args.aligner == None:
+        args.aligner = previousAligner if previousAligner != None \
+                       else "gmap" if args.gmapDir != None \
+                       else "minimap2"
+    
+    if previousAligner not in [None, args.aligner]:
+        raise ValueError(f"'{args.workingDirectory}' already contains {previousAligner} alignments, but " +
+                         f"you've specified '--aligner {args.aligner}'; initialise a new directory instead.")
+
 def validate_args(args):
     args.workingDirectory = os.path.abspath(args.workingDirectory)
     if not os.path.exists(args.workingDirectory):
@@ -120,14 +137,8 @@ def validate_init_args(args):
               "this is the standard table for Eukaryotes, not Prokaryotes. Your " + 
               "results may be incorrect.")
     
-    # Validate that a resumed analysis is using the same aligner
-    """Mixing the alignments of different programs would make clustering results unpredictable, and
-    'cluster' can resume from a previous run without noticing that the alignments have changed"""
-    if locations.aligner not in [None, args.aligner]:
-        raise ValueError(f"'{args.workingDirectory}' already contains {locations.aligner} alignments, but " +
-                         f"you've specified '--aligner {args.aligner}'; initialise a new directory instead.")
-    
-    # Validate aligner location
+    # Validate aligner choice and location
+    _set_aligner(args, locations)
     if args.aligner == "minimap2":
         _validate_minimap2(args)
     else:

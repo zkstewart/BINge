@@ -3,6 +3,7 @@
 import os, sys, gzip, random, shutil, subprocess, unittest
 import networkx as nx
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -22,7 +23,7 @@ from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
 from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
-    check_for_duplicates, check_for_seqid_consistency
+    check_for_duplicates, check_for_seqid_consistency, _set_aligner
 from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
 from tests.evaluate_vertebrates_clustering import parse_orthologs
 
@@ -299,6 +300,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--threads", str(threads)
@@ -327,7 +329,7 @@ class TestMain(unittest.TestCase):
                         f"Expected '{clusterFile}' to have an .ok file")
     
     def test_minimap2(self):
-        'BINge should run without GMAP, and prevent different aligners being mixed'
+        'BINge should default to minimap2 without needing GMAP, and prevent different aligners being mixed'
         if shutil.which("minimap2") == None:
             self.skipTest("minimap2 is not in the PATH variable")
         
@@ -341,7 +343,7 @@ class TestMain(unittest.TestCase):
         ]
         
         # Init act & assert
-        returncode, stdout, stderr = run_subprocess(cmd + ["--aligner", "minimap2"])
+        returncode, stdout, stderr = run_subprocess(cmd)
         self.assertTrue(stderr == "", f"'init' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(os.path.join(locations.mappingDir, "genome1_to_genome1_minimap2.gff3.ok")))
         self.assertFalse(os.path.exists(os.path.join(locations.genomesDir, "genome1.gmap")), "GMAP should not be used")
@@ -370,6 +372,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--ig", f"{ig_gff2},{ig_fasta2}",
@@ -416,6 +419,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ig", f"{gff5},{fasta5}",
@@ -465,6 +469,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ig", f"{gff5},{fasta5}",
@@ -519,6 +524,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--ix", ix_mrna, # ix_mrna can't be extracted as the ORF is too short and has no ATG start codon
@@ -544,6 +550,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", mrna6,
@@ -591,6 +598,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -639,6 +647,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", i_fasta1,
             "--ig", f"{ig_gff2},{ig_fasta2}",
@@ -679,6 +688,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ig", f"{gff5},{fasta5}",
@@ -727,6 +737,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ig", f"{gff5},{fasta5}",
@@ -775,6 +786,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ix", mrna6,
@@ -820,6 +832,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -866,6 +879,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -1930,6 +1944,30 @@ class TestGFF3Graph(unittest.TestCase):
         graphObj = GFF3Graph(self._write("circular.gff3", lines), typesToParse=GFF3Graph.BINGE_TYPES)
         self.assertEqual(str(graphObj["m"].as_gene_model(genome, "CDS")), "GGTAA" + "CC")
     
+    def test_microbial_cds(self):
+        'Alternative CDS of a gene should not be joined together, unlike the pieces of a single CDS'
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        gene = ["chr", "gene", 1, 18, "+", "ID=g"]
+        for name, cds, expected in [
+            ("alternative start", [[7, 12, "a"], [1, 12, "b"]], [[1, 12]]),
+            ("alternative with slippage", [[1, 12, "a"], [1, 6, "b"], [6, 8, "b"]], [[1, 12]]),
+            ("split CDS", [[1, 3, "a"], [7, 12, "a"]], [[1, 3], [7, 12]]),
+            ("split CDS with slippage", [[1, 6, "a"], [6, 12, "a"]], [[1, 6], [6, 12]]),
+            ("split CDS with unique IDs", [[1, 6, "a"], [6, 12, "b"]], [[1, 6], [6, 12]])
+        ]:
+            with self.subTest(name):
+                # Arrange
+                gff3File = self._write("microbial.gff3", [gene] + [["chr", "CDS", s, e, "+", f"ID={i};Parent=g"] for s, e, i in cds])
+                
+                # Act
+                graphObj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
+                sequence = str(graphObj["g"].as_gene_model(genome, "CDS"))
+                coords = [ [start, end] for *_, cdsCoords in graphObj.binge_iterator(isMicrobial=True) for start, end, _ in cdsCoords ]
+                
+                # Assert
+                self.assertEqual(coords, expected, "Pre-seeding should use the expected CDS")
+                self.assertEqual(sequence, "".join([ "AAACCCGGGTTTACGTAC"[s-1:e] for s, e in expected ]))
+    
     def test_repeated_ids(self):
         'Multi-line features are valid, but mistakenly duplicated transcripts are not'
         # Arrange
@@ -1953,6 +1991,23 @@ class TestGFF3Graph(unittest.TestCase):
             self.assertEqual(graphObj.ftypes["mRNA"], ["m"])
 
 class TestMinimap2(unittest.TestCase):
+    def test_set_aligner(self):
+        'Default should be minimap2, unless there is an indication that GMAP is in use'
+        for previous, specified, gmapDir, expected in [
+            (None, None, None, "minimap2"), (None, "gmap", None, "gmap"), (None, None, "/gmap", "gmap"),
+            ("gmap", None, None, "gmap"), ("minimap2", None, "/gmap", "minimap2"),
+            ("gmap", "minimap2", None, None), ("minimap2", "gmap", None, None)
+        ]:
+            with self.subTest(previous=previous, specified=specified, gmapDir=gmapDir):
+                args = SimpleNamespace(aligner=specified, gmapDir=gmapDir, workingDirectory="test")
+                locations = SimpleNamespace(aligner=previous)
+                if expected == None:
+                    with self.assertRaises(ValueError):
+                        _set_aligner(args, locations)
+                else:
+                    _set_aligner(args, locations)
+                    self.assertEqual(args.aligner, expected)
+    
     def test_parse_paf_line(self):
         'Alignment details should be on the same basis as those of GMAP'
         paf = "s1\t200\t10\t198\t-\tchr\t1000\t99\t393\t180\t192\t60\ttp:A:P\tcg:Z:90M2I10M4D50M100N36M"
