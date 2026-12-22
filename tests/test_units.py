@@ -7,13 +7,16 @@ from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from modules.bins import BinCollection, Bin, BinBundle
-from modules.gff3 import GmapGFF3, GFF3Graph
+from modules.gff3 import GmapGFF3, GFF3Graph, DuplicateFeatureError
 from modules.gff3tofasta import gff3_to_fasta
+from modules.external import run_program, ExternalProgramError
 from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
 from modules.bin_handling import GmapBinProcess, CollectionSeedProcess, \
     find_overlapping_bins, add_bin_to_collection
 from modules.gmap_handling import GMAP
+from modules.gff3fasta import FASTA
+from modules.minimap2 import Minimap2
 from modules.parsing import BINge_Results, load_sequence_length_index
 from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
@@ -322,6 +325,37 @@ class TestMain(unittest.TestCase):
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(clusterFile + ".ok"),
                         f"Expected '{clusterFile}' to have an .ok file")
+    
+    def test_minimap2(self):
+        'BINge should run without GMAP, and prevent different aligners being mixed'
+        if shutil.which("minimap2") == None:
+            self.skipTest("minimap2 is not in the PATH variable")
+        
+        # Arrange
+        cleanup_working_directory()
+        locations = Locations(workDir)
+        i_gff1, i_fasta1, _, _, _, _, _, _, _, _, _ = obtain_input_args1()
+        cmd = [
+            PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "-d", workDir, "-i", f"{i_gff1},{i_fasta1}"
+        ]
+        
+        # Init act & assert
+        returncode, stdout, stderr = run_subprocess(cmd + ["--aligner", "minimap2"])
+        self.assertTrue(stderr == "", f"'init' has stderr output: {stderr}")
+        self.assertTrue(os.path.isfile(os.path.join(locations.mappingDir, "genome1_to_genome1_minimap2.gff3.ok")))
+        self.assertFalse(os.path.exists(os.path.join(locations.genomesDir, "genome1.gmap")), "GMAP should not be used")
+        self.assertEqual(locations.aligner, "minimap2")
+        
+        # Cluster act & assert
+        returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "cluster", "-d", workDir])
+        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
+        self.assertTrue(os.path.isfile(clusterFile + ".ok"), f"Expected '{clusterFile}' to have an .ok file")
+        
+        # Changing aligner act & assert
+        returncode, stdout, stderr = run_subprocess(cmd + ["--aligner", "gmap"])
+        self.assertIn("already contains minimap2 alignments", stderr)
     
     def test_with_ipair_ig_noix(self):
         # Arrange: obtain variables
@@ -1828,6 +1862,145 @@ class TestGFF3Graph(unittest.TestCase):
         self.assertEqual(numFeatures, 2, "GMAP GFF3 should contain 2 features")
         self.assertEqual(mrnaIDs, ['genome1.1.mrna1', 'genome1.2.mrna1'],
                          "Should be ['genome1.1', 'genome1.2']")
+    
+    def _write(self, name, lines):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, f"TestGFF3Graph.{name}")
+        with open(tmpFile, "w") as fileOut:
+            for contig, ftype, start, end, strand, attributes in lines:
+                fileOut.write(f"{contig}\ttest\t{ftype}\t{start}\t{end}\t.\t{strand}\t{0 if ftype == 'CDS' else '.'}\t{attributes}\n")
+        return tmpFile
+    
+    def _write_genome(self, sequence):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, "TestGFF3Graph.fasta")
+        with open(tmpFile, "w") as fileOut:
+            fileOut.write(f">chr\n{sequence}\n")
+        return FASTA(tmpFile)
+    
+    def _trans_spliced(self, parts):
+        'Parts are listed as [start, end, strand, partNumber]; lines are in genomic order, unlike the parts'
+        attr = lambda part: f";part={part}" if part != None else ""
+        lines = [["chr", "gene", s, e, x, f"ID=g{attr(p)}"] for s, e, x, p in parts]
+        lines.append(["chr", "mRNA", parts[0][0], parts[0][1], "?", "ID=m;Parent=g"])
+        for ftype in ["exon", "CDS"]:
+            lines += [["chr", ftype, s, e, x, f"ID={ftype}1;Parent=m{attr(p)}"] for s, e, x, p in parts]
+        return lines
+    
+    def test_trans_splicing(self):
+        'Numbered pieces should be joined in order, with each being on its own strand'
+        # Arrange
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        gff3File = self._write("trans.gff3", self._trans_spliced([[1, 3, "+", 3], [7, 9, "-", 1], [13, 15, "?", 2]]))
+        
+        # Act
+        graphObj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
+        
+        # Assert
+        self.assertEqual(graphObj["g"].strand, "?", "Gene with pieces on different strands has no single strand")
+        self.assertEqual((graphObj["g"].start, graphObj["g"].end), (1, 15), "Gene should span all of its pieces")
+        self.assertEqual(len(graphObj["g"].mRNA), 1, "The gene should have one mRNA")
+        for ftype in ["CDS", "exon"]:
+            self.assertEqual(str(graphObj["m"].as_gene_model(genome, ftype)), "CCC" + "ACG" + "AAA")
+        self.assertEqual(len(list(graphObj.binge_iterator())), 1, "Should be available for pre-seeding")
+    
+    def test_trans_splicing_same_strand(self):
+        'Order should be followed even when all pieces are on the same strand'
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        lines = self._trans_spliced([[1, 3, "-", 1], [7, 9, "-", 2]])
+        lines[2][4] = "-"
+        graphObj = GFF3Graph(self._write("trans_same.gff3", lines))
+        self.assertEqual(str(graphObj["m"].as_gene_model(genome, "CDS")), "TTT" + "CCC")
+    
+    def test_trans_splicing_without_order(self):
+        'Without numbering we cannot know the sequence, and hence it should be skipped everywhere'
+        graphObj = GFF3Graph(self._write("trans_unordered.gff3", self._trans_spliced([[1, 3, "+", None], [7, 9, "-", None]])))
+        self.assertTrue(graphObj["m"].isUnresolvable)
+        self.assertEqual(list(graphObj.binge_iterator()), [])
+    
+    def test_circular_contig(self):
+        'Positions past the end of a circular contig should continue from its start'
+        # Arrange
+        genome = self._write_genome("AAACCCGGGT")
+        lines = [["chr", "region", 1, 10, "+", "ID=chr;Is_circular=true"],
+                 ["chr", "mRNA", 8, 15, "+", "ID=m"],
+                 ["chr", "CDS", 8, 12, "+", "ID=c;Parent=m"], ["chr", "CDS", 14, 15, "+", "ID=c;Parent=m"]]
+        
+        # Act & Assert
+        graphObj = GFF3Graph(self._write("circular.gff3", lines), typesToParse=GFF3Graph.BINGE_TYPES)
+        self.assertEqual(str(graphObj["m"].as_gene_model(genome, "CDS")), "GGTAA" + "CC")
+    
+    def test_repeated_ids(self):
+        'Multi-line features are valid, but mistakenly duplicated transcripts are not'
+        # Arrange
+        match = [["chr", "cDNA_match", 1, 5, "+", "ID=x;Target=a"], ["chr", "cDNA_match", 9, 12, "+", "ID=x;Target=a"]]
+        mrna = [["chr", "mRNA", 1, 5, "+", "ID=m"], ["chr", "CDS", 1, 5, "+", "ID=c;Parent=m"]]
+        validFile = self._write("repeated.gff3", match + mrna)
+        invalidFile = self._write("duplicated.gff3", mrna + mrna)
+        
+        # Act & Assert
+        self.assertEqual((GFF3Graph(validFile)["x"].start, GFF3Graph(validFile)["x"].end), (1, 12))
+        self.assertFalse(GFF3Graph(validFile, typesToParse=GFF3Graph.BINGE_TYPES).has_key("x"))
+        with self.assertRaises(DuplicateFeatureError):
+            GFF3Graph(invalidFile)
+    
+    def test_skipped_types(self):
+        'Children of irrelevant features should never be mistaken as belonging to an mRNA, regardless of line order'
+        parent, child = ["chr", "V_gene_segment", 1, 5, "+", "ID=v"], ["chr", "CDS", 1, 5, "+", "ID=c;Parent=v"]
+        mrna = [["chr", "mRNA", 1, 5, "+", "ID=m"], ["chr", "CDS", 1, 5, "+", "ID=d;Parent=m"]]
+        for lines in [[parent, child], [child, parent]]:
+            graphObj = GFF3Graph(self._write("skipped.gff3", lines + mrna), typesToParse=GFF3Graph.BINGE_TYPES)
+            self.assertEqual(graphObj.ftypes["mRNA"], ["m"])
+
+class TestMinimap2(unittest.TestCase):
+    def test_parse_paf_line(self):
+        'Alignment details should be on the same basis as those of GMAP'
+        paf = "s1\t200\t10\t198\t-\tchr\t1000\t99\t393\t180\t192\t60\ttp:A:P\tcg:Z:90M2I10M4D50M100N36M"
+        result = Minimap2.parse_paf_line(paf)
+        self.assertEqual(result["exons"], [[100, 253], [354, 389]])
+        self.assertEqual((result["coverage"], result["identity"], result["indels"]), (94.0, 93.8, 6))
+        self.assertEqual((result["Name"], result["contig"], result["strand"]), ("s1", "chr", "-"))
+    
+    def test_align(self):
+        'A spliced sequence should align across its intron'
+        # Arrange
+        minimap2 = shutil.which("minimap2")
+        if minimap2 == None:
+            self.skipTest("minimap2 is not in the PATH variable")
+        os.makedirs(workDir, exist_ok=True)
+        random.seed(0)
+        flank1, exon1, intron, exon2, flank2 = [ "".join(random.choices("ACGT", k=n)) for n in [1000, 300, 400, 250, 1000] ]
+        genomeFile, queryFile, outputFile = [ os.path.join(workDir, f"TestMinimap2.align.{x}") for x in ["genome", "cds", "gff3"] ]
+        with open(genomeFile, "w") as fileOut:
+            fileOut.write(f">chr\n{flank1}{exon1}GT{intron}AG{exon2}{flank2}\n")
+        with open(queryFile, "w") as fileOut:
+            fileOut.write(f">s1\n{exon1}{exon2}\n")
+        
+        # Act
+        Minimap2(queryFile, genomeFile, os.path.dirname(minimap2)).align(outputFile)
+        results = list(GmapGFF3(outputFile))
+        
+        # Assert
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["exons"], [[1001, 1300], [1705, 1954]])
+        self.assertEqual((results[0]["coverage"], results[0]["identity"], results[0]["indels"]), (100.0, 100.0, 0))
+        self.assertFalse(os.path.exists(outputFile + ".paf.tmp"), "Temporary file should be cleaned up")
+    
+    def test_gff3_roundtrip(self):
+        'BINge should read back the same details that we wrote'
+        # Arrange
+        os.makedirs(workDir, exist_ok=True)
+        pafFile, gff3File = [ os.path.join(workDir, f"TestMinimap2.{x}") for x in ["paf", "gff3"] ]
+        paf = "s=1\t100\t0\t100\t+\tchr\t1000\t9\t159\t100\t100\t60\ttp:A:P\tcg:Z:60M50N40M\n"
+        with open(pafFile, "w") as fileOut:
+            fileOut.write(paf + paf.replace("s=1", "s2"))
+        
+        # Act
+        Minimap2.paf_to_gff3(pafFile, gff3File)
+        results = list(GmapGFF3(gff3File))
+        
+        # Assert
+        self.assertEqual(results, [Minimap2.parse_paf_line(paf), Minimap2.parse_paf_line(paf.replace("s=1", "s2"))])
 
 class TestNovelPopulate(unittest.TestCase):
     def test_populate_reject_novel(self):
@@ -2395,6 +2568,37 @@ class TestEvaluation(unittest.TestCase):
         self.assertEqual(len({ groupDict[x] for x in [1, 10, 20, 30] }), 1)
         self.assertEqual(groupDict[2], groupDict[11])
         self.assertNotEqual(groupDict[1], groupDict[2])
+
+class TestExternalPrograms(unittest.TestCase):
+    'External program messages change between versions, so success should be judged by exit code alone'
+    def test_success_with_stderr(self):
+        run_program([sys.executable, "-c", "import sys; print('WARN: unfamiliar message', file=sys.stderr)"], "test")
+    
+    def test_failure_with_reassuring_stderr(self):
+        'A program which fails after saying it is writing its results has still failed'
+        code = "import sys; print('details'); print('writing results to x', file=sys.stderr); sys.exit(3)"
+        with self.assertRaises(ExternalProgramError) as context:
+            run_program([sys.executable, "-c", code], "salmon quant")
+        for text in ["salmon quant", "exit code 3", "details", "writing results to x"]:
+            self.assertIn(text, str(context.exception))
+    
+    def test_stdin_stdout(self):
+        'Files should be passed through a program, including where locations contain spaces'
+        # Arrange
+        os.makedirs(workDir, exist_ok=True)
+        inputFile = os.path.join(workDir, "TestExternalPrograms input.txt")
+        outputFile = os.path.join(workDir, "TestExternalPrograms output.txt")
+        with open(inputFile, "w") as fileOut:
+            fileOut.write("acgt")
+        
+        # Act
+        with open(inputFile, "rb") as fileIn:
+            run_program([sys.executable, "-c", "import sys; print(sys.stdin.read().upper(), end='')"], "test",
+                        stdin=fileIn, stdout=outputFile)
+        
+        # Assert
+        with open(outputFile, "r") as fileIn:
+            self.assertEqual(fileIn.read(), "ACGT")
 
 if __name__ == '__main__':
     unittest.main()

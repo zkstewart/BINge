@@ -72,6 +72,20 @@ class Locations:
     def annotateDir(self):
         return os.path.join(self.workingDirectory, "annotate")
     
+    @property
+    def aligner(self):
+        '''
+        Returns:
+            aligner -- a string of the program which was used to make the alignment files in this
+                       working directory, or None if there aren't any.
+        '''
+        if os.path.isdir(self.mappingDir):
+            for fileName in os.listdir(self.mappingDir):
+                for aligner in ["gmap", "minimap2"]:
+                    if fileName.endswith(f"_{aligner}.gff3"):
+                        return aligner
+        return None
+    
     # Naive file properties
     @property
     def inputsJson(self):

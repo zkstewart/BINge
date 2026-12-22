@@ -17,6 +17,7 @@ BINge initialise -d /location/of/working/directory \
     -i /location/of/genome1.gff3,/location/of/genome1.fasta \ # .gff3 file optional for 'pre-seeding'
     --ix /location/of/transcriptome1.fasta \ # mRNA or CDS
     --ig /location/of/annotation1.gff3,/location/of/annotation1.fasta \ # extracts mRNA/CDS/protein sequences
+    --aligner minimap2 \ # optional, much faster than the default of GMAP
     --threads 8
 
 # Cluster all sequences within the initialised directory

@@ -20,6 +20,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from modules.bins import BinBundle
 from modules.bin_handling import generate_bin_collections, populate_bin_collections
 from modules.gmap_handling import auto_gmapping
+from modules.minimap2 import auto_minimapping
 from modules.clustering import cluster_unbinned_sequences
 from modules.parsing import BINge_Results
 from modules.validation import validate_args, validate_init_args, \
@@ -191,7 +192,7 @@ def main():
     clusterLong = """BINge 'cluster' follows on from 'initialise' and performs the clustering
     analysis.
     ###
-    Note 1: BINge requires you to install GMAP and either MMseqs2 or CD-HIT.
+    Note 1: BINge requires you to install GMAP or minimap2, and either MMseqs2 or CD-HIT.
     ###
     Note 2: Sequences which do not align against the genome are considered to be "unbinned".
     These will be clustered with MMseqs2 cascaded clustering by default, which is the recommended
@@ -300,6 +301,17 @@ def main():
                          help="""Optionally, specify how many threads to run when multithreading
                          is available (default=1)""",
                          default=1)
+    iparser.add_argument("--aligner", dest="aligner",
+                         required=False,
+                         choices=["gmap", "minimap2"],
+                         help="""Optionally, specify which program to use for aligning sequences to
+                         each genome; minimap2 is much faster than GMAP, and gives similar clustering
+                         results (default='gmap')""",
+                         default="gmap")
+    iparser.add_argument("--minimap2Dir", dest="minimap2Dir",
+                         required=False,
+                         help="""Optionally, if using minimap2 and it is not discoverable in your PATH,
+                         specify the directory containing the 'minimap2' executable""")
     iparser.add_argument("--gmapDir", dest="gmapDir",
                          required=False,
                          help="""Optionally, if GMAP is not discoverable in your PATH, specify the
@@ -331,8 +343,7 @@ def main():
                          default=1)
     cparser.add_argument("--gmapDir", dest="gmapDir",
                          required=False,
-                         help="""Optionally, if GMAP is not discoverable in your PATH, specify the
-                         directory containing the 'gmap' and 'gmap_build' executables""")
+                         help=argparse.SUPPRESS) # not used by 'cluster', but allowed so existing commands still work
     cparser.add_argument("--clusterer", dest="unbinnedClusterer",
                          required=False,
                          choices=["mmseqs-cascade", "mmseqs-linclust", "cd-hit"],
@@ -454,7 +465,7 @@ def imain(args, locations):
         args.targetGenomeFiles, args.inputGff3Files,
         args.inputTxomeFiles, locations)
     
-    # Process all input types prior to GMAP alignment
+    # Process all input types prior to alignment
     futures = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.threads) as executor:
         # Handle -i files
@@ -462,9 +473,10 @@ def imain(args, locations):
             futures.append(
                 executor.submit(targetGenome.extract_sequences, args.isMicrobial, args.translationTable)
             )
-            futures.append(
-                executor.submit(targetGenome.gmap_index, args.gmapDir)
-            )
+            if args.aligner == "gmap":
+                futures.append(
+                    executor.submit(targetGenome.gmap_index, args.gmapDir)
+                )
         # Handle --ig files
         for annotatedGenome in annotatedGenomes:
             futures.append(
@@ -506,9 +518,13 @@ def imain(args, locations):
         if not transcriptome.wasExtracted:
             check_for_seqid_consistency(transcriptome.mrna, transcriptome.cds, transcriptome.aa)
     
-    # Perform GMAP mapping
-    auto_gmapping(targetGenomes, annotatedGenomes, transcriptomes,
-                  locations.mappingDir, args.gmapDir, args.threads)
+    # Align sequences to each genome
+    if args.aligner == "minimap2":
+        auto_minimapping(targetGenomes, annotatedGenomes, transcriptomes,
+                         locations.mappingDir, args.minimap2Dir, args.threads)
+    else:
+        auto_gmapping(targetGenomes, annotatedGenomes, transcriptomes,
+                      locations.mappingDir, args.gmapDir, args.threads)
     
     # Store the argument objects for use during clustering
     inputs_to_json(locations, targetGenomes, annotatedGenomes, transcriptomes, args.isMicrobial)
@@ -576,25 +592,25 @@ def cmain(args, locations):
             for index, _cl in enumerate(collectionList):
                 print(f"# Collection #{index+1} contains {len(_cl)} bins")
         
-        # Locate GMAP alignments
+        # Locate GMAP or minimap2 alignments
         gmapFiles = [
             os.path.join(locations.mappingDir, f)
             for f in os.listdir(locations.mappingDir)
             if f.endswith(".gff3")
         ]
         
-        # Ensure that each GMAP alignment has a corresponding .ok file
+        # Ensure that each alignment has a corresponding .ok file
         for gmapFile in gmapFiles:
             if not os.path.exists(gmapFile + ".ok"):
-                raise FileNotFoundError(f"The GMAP file '{gmapFile}' lacks a .ok flag; rerun initialise " + 
+                raise FileNotFoundError(f"The alignment file '{gmapFile}' lacks a .ok flag; rerun initialise " + 
                                         "before attempting to cluster!")
         
-        # Parse GMAP alignments into our bin collection with multiple threads
+        # Parse alignments into our bin collection with multiple threads
         collectionList = populate_bin_collections(locations.genomesDir,
                                                   collectionList, gmapFiles,
                                                   args.threads)
         if args.debug:
-            print(f"# Populated collections based on GMAP alignments")
+            print(f"# Populated collections based on alignments")
             for index, _cl in enumerate(collectionList):
                 print(f"# Collection #{index+1} now contains {len(_cl)} bins")
         
@@ -646,6 +662,10 @@ def vmain(args, locations):
     print(f"# Parameters for '{args.runDir}':")
     for key, value in params.items():
         print(f"{key}: {value}")
+    print()
+    
+    aligner = locations.aligner
+    print(f"# Alignment program: {'not run yet' if aligner is None else aligner}")
     print()
     
     # Derive the files used in the analysis

@@ -33,6 +33,15 @@ def _validate_gmap(args):
         if not os.path.isdir(args.gmapDir):
             raise FileNotFoundError(f"Unable to locate the GMAP directory '{args.gmapDir}'")
 
+def _validate_minimap2(args):
+    if args.minimap2Dir == None:
+        minimap2 = shutil.which("minimap2")
+        if minimap2 == None:
+            raise FileNotFoundError("--minimap2Dir wasn't specified, and 'minimap2' is missing from your PATH")
+        args.minimap2Dir = os.path.dirname(minimap2)
+    elif not os.path.isfile(os.path.join(args.minimap2Dir, "minimap2")):
+        raise FileNotFoundError(f"Unable to locate 'minimap2' within the directory '{args.minimap2Dir}'")
+
 def validate_args(args):
     args.workingDirectory = os.path.abspath(args.workingDirectory)
     if not os.path.exists(args.workingDirectory):
@@ -111,8 +120,18 @@ def validate_init_args(args):
               "this is the standard table for Eukaryotes, not Prokaryotes. Your " + 
               "results may be incorrect.")
     
-    # Validate GMAP location
-    _validate_gmap(args)
+    # Validate that a resumed analysis is using the same aligner
+    """Mixing the alignments of different programs would make clustering results unpredictable, and
+    'cluster' can resume from a previous run without noticing that the alignments have changed"""
+    if locations.aligner not in [None, args.aligner]:
+        raise ValueError(f"'{args.workingDirectory}' already contains {locations.aligner} alignments, but " +
+                         f"you've specified '--aligner {args.aligner}'; initialise a new directory instead.")
+    
+    # Validate aligner location
+    if args.aligner == "minimap2":
+        _validate_minimap2(args)
+    else:
+        _validate_gmap(args)
     
     return locations
 
@@ -129,9 +148,6 @@ def validate_cluster_args(args):
     if not 0.0 < args.clusterVoteThreshold <= 1.0:
         raise ValueError("--clusterVoteThreshold should be given a value greater than zero, and equal to " + 
                          "or less than 1")
-    
-    # Validate GMAP location
-    _validate_gmap(args)
     
     # Validate optional MMseqs2 parameters
     if args.unbinnedClusterer in ["mmseqs-cascade", "mmseqs-linclust"]:
