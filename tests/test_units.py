@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import os, sys, gzip, random, shutil, subprocess, unittest
+import os, sys, gzip, pickle, random, shutil, subprocess, unittest
 import networkx as nx
 from pathlib import Path
 from types import SimpleNamespace
@@ -2318,6 +2318,76 @@ class TestGmapBinProcess(unittest.TestCase):
             self.assertEqual(len(bin.data.ids), 2, "Each bin should contain the same ID from both files")
             self.assertEqual(prefixes, {"annotations1", "transcriptome1"}, "Each bin should have one ID from each file")
             self.assertEqual(len(seqIDs), 1, "Both sequences should share the same sequence ID")
+
+class TestPlacementSelection(unittest.TestCase):
+    LENGTHS = {"chr1": 100000}
+    
+    def _alignment(self, start, coverage=100.0, identity=100.0, indels=0, name="seq1"):
+        return {"contig": "chr1", "start": start, "end": start + 999, "strand": "+", "coverage": coverage,
+                "identity": identity, "indels": indels, "Name": name, "exons": [[start, start + 999]]}
+    
+    def _select(self, *alignments):
+        "Returns the start positions of the alignments that were selected"
+        return [ x["start"] for x in GmapBinProcess.select_placements(list(alignments), self.LENGTHS) ]
+    
+    def test_best_has_most_matching_sequence(self):
+        "Slightly higher coverage should not beat much higher identity"
+        self.assertEqual(self._select(self._alignment(10000, coverage=100.0, identity=92.0),
+                                      self._alignment(20000, coverage=99.0, identity=99.0)), [20000])
+    
+    def test_near_ties_kept_when_best_is_near_perfect(self):
+        self.assertEqual(self._select(self._alignment(10000, identity=99.9), self._alignment(20000),
+                                      self._alignment(30000, identity=99.8), self._alignment(40000, coverage=99.0),
+                                      self._alignment(50000, coverage=98.9)), [20000, 10000, 40000])
+    
+    def test_near_ties_at_identity_limit(self):
+        "99.8 + 0.1 is less than 99.9 with floating point numbers, but should be treated as equal"
+        self.assertEqual(self._select(self._alignment(10000, identity=99.9),
+                                      self._alignment(20000, identity=99.8)), [10000, 20000])
+    
+    def test_near_ties_dropped_when_best_is_imperfect(self):
+        "Exact ties should still be kept"
+        self.assertEqual(self._select(self._alignment(10000, identity=98.5), self._alignment(20000, identity=98.4),
+                                      self._alignment(30000, identity=98.5)), [10000, 30000])
+    
+    def test_no_fallback_to_worse_location(self):
+        "If the best location is unsuitable, the sequence should not be placed somewhere worse"
+        self.assertEqual(self._select(self._alignment(10000, identity=99.0, indels=11),
+                                      self._alignment(20000, identity=95.0)), [])
+    
+    def test_low_coverage_allowed_only_at_contig_edge(self):
+        self.assertEqual(self._select(self._alignment(10000, coverage=90.0)), [])
+        self.assertEqual(self._select(self._alignment(999, coverage=90.0)), [999])
+        self.assertEqual(self._select(self._alignment(98500, coverage=90.0)), [98500])
+    
+    def test_identity_cutoff(self):
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([]), 0)
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([100.0] * 10), 98.5, "Should apply the minimum IQR")
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([99.0, 95.0, 97.0, 98.0]), 91.0,
+                         "Should be Q1 - 3*IQR regardless of input order") # Q1 = 97, Q3 = 99
+    
+    def test_low_identity_outliers_are_not_binned(self):
+        # Arrange
+        cleanup_working_directory()
+        gmapFile = os.path.join(workDir, "TestPlacementSelection.gff3")
+        indexFile = os.path.join(workDir, "TestPlacementSelection.pkl")
+        with open(indexFile, "wb") as fileOut:
+            pickle.dump(self.LENGTHS, fileOut)
+        with open(gmapFile, "w") as fileOut:
+            fileOut.write("##gff-version 3\n")
+            for i in range(20):
+                start, identity = 2000 * (i + 1), 90.0 if i == 19 else 99.0
+                fileOut.write(f"chr1\tx\tgene\t{start}\t{start+999}\t.\t+\t.\tID=p{i};Name=seq{i}\n" +
+                              f"chr1\tx\tmRNA\t{start}\t{start+999}\t.\t+\t.\tID=m{i};Name=seq{i};" +
+                              f"coverage=100.0;identity={identity};indels=0\n" +
+                              f"chr1\tx\texon\t{start}\t{start+999}\t.\t+\t.\tID=e{i};Name=seq{i}\n")
+        
+        # Act
+        binCollection = GmapBinProcess().task([["transcriptome1", gmapFile]], BinCollection(), indexFile)
+        
+        # Assert
+        binned = { seqID for bin in binCollection for prefix, seqID in bin.data.ids }
+        self.assertEqual(binned, { f"seq{i}" for i in range(19) }, "Only seq19 should be left out")
 
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):

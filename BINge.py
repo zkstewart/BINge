@@ -594,9 +594,10 @@ def cmain(args, locations):
                 print(f"# Collection #{index+1} contains {len(_cl)} bins")
         
         # Locate GMAP or minimap2 alignments
+        "Bins depend on the order that alignments are added, so sort files for consistent results"
         gmapFiles = [
             os.path.join(locations.mappingDir, f)
-            for f in os.listdir(locations.mappingDir)
+            for f in sorted(os.listdir(locations.mappingDir))
             if f.endswith(".gff3")
         ]
         
