@@ -23,7 +23,7 @@ def gff3_to_fasta(gff3FileIn, fastaFileIn, mrnaFileOut, cdsFileOut, protFileOut,
     '''
     # Parse genome sequence and annotation
     fasta = FASTA(fastaFileIn)
-    gff3 = GFF3Graph(gff3FileIn)
+    gff3 = GFF3Graph(gff3FileIn, typesToParse=GFF3Graph.BINGE_TYPES)
     
     # Identify which feature types we will iterate through
     if isMicrobial:
@@ -50,11 +50,12 @@ def gff3_to_fasta(gff3FileIn, fastaFileIn, mrnaFileOut, cdsFileOut, protFileOut,
                                    f"but that contig does not occur in the '{fastaFileIn}' FASTA file, suggesting that " +
                                    "your GFF3 and FASTA files are mismatched")
                 
-                # Avoid trans-splicing
-                if feature.strand == "?":
+                # Avoid trans-splicing if we don't know how to order its pieces
+                if feature.isUnresolvable:
                     if not warnedOnce1:
                         print(f"WARNING: '{featureID}' in '{gff3FileIn}' has trans-splicing of mixed strands (strand == '?') " + 
-                              f"which is not handled by BINge; it and similar {featureType}'s will not be produced")
+                              "without 'part' attributes to indicate how its pieces should be ordered; it and similar " +
+                              f"{featureType}'s will not be produced")
                         warnedOnce1 = True
                     continue
                 

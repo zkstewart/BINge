@@ -1,6 +1,6 @@
 #! python3
 
-import os, re, sys
+import gc, os, re, sys
 from collections import Counter
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -11,6 +11,7 @@ class GFF3Feature:
     IMMUTABLE = ["ID", "ftype"] # these attributes should never change once set
     HEADER_FORMAT = ["contig", "source", "ftype", "start", "end", "score", "strand", "frame", "attributes"]
     CONTROLLED_ATTRIBUTES = ["ID", "Parent"] # these attributes are controlled by the GFF3Feature class
+    PART_REGEX = re.compile(r"\d+")
     
     def __init__(self, ID, ftype, start=None, end=None, strand=None, contig=None,
                  source=None, score=None, frame=None, attributes=None, children=None, parents=None,
@@ -30,6 +31,7 @@ class GFF3Feature:
         self.children = children
         self.parents = parents
         self.isInferred = isInferred # flag for checking if this feature was parsed or inferred
+        self.circularLength = None # set if this feature extends past the end of a circular contig
         self.isGFF3Feature = True # flag for easier type checking
     
     @staticmethod
@@ -107,7 +109,7 @@ class GFF3Feature:
     
     @strand.setter
     def strand(self, value):
-        ACCEPTED_STRANDS = ["+", "-", "."] # "." might represent unknown strand
+        ACCEPTED_STRANDS = ["+", "-", ".", "?"] # "." means unstranded, "?" means relevant but unknown e.g., trans-splicing on both strands
         if value != None:
             if not value in ACCEPTED_STRANDS:
                 raise ValueError(f"Strand value '{value}' is not recognised; should be one of {ACCEPTED_STRANDS}")
@@ -299,6 +301,39 @@ class GFF3Feature:
             child.format(alreadyFound, recursion)
         return "\n".join(recursion) + "\n"
     
+    @property
+    def part(self):
+        '''
+        Features made of pieces which are not simply ordered by their genomic position i.e., as
+        occurs with trans-splicing, have these pieces numbered with a 'part' attribute in NCBI GFF3s.
+        
+        Returns:
+            part -- an integer of this feature's position in the order, or None if it is not numbered.
+        '''
+        match = GFF3Feature.PART_REGEX.match(self._attributes.get("part", "")) if self._attributes else None
+        return int(match.group()) if match else None
+    
+    def ordered_parts(self, sequenceType):
+        '''
+        Parameters:
+            sequenceType -- a string indicating the type of children to order i.e., "CDS" or "exon".
+        Returns:
+            orderedParts -- a list of children ordered by their 'part' number, or None if
+                            the children do not have an explicit order.
+        '''
+        parts = { child.part: child for child in getattr(self, sequenceType, []) }
+        if None in parts or len(parts) == 0 or len(parts) != len(getattr(self, sequenceType)):
+            return None
+        return [ parts[number] for number in sorted(parts) ]
+    
+    @property
+    def isUnresolvable(self):
+        '''
+        A feature that is trans-spliced from both strands can only be turned into a sequence if
+        we are told what order its pieces go in.
+        '''
+        return self.strand == "?" and any( self.ordered_parts(x) == None for x in ["CDS", "exon"] if hasattr(self, x) )
+    
     def as_sequence(self, fastaObj):
         '''
         Making use of the class objects defined in this repository, obtains
@@ -311,6 +346,12 @@ class GFF3Feature:
                       self.start and self.end (and optionally self.contig)
         '''
         if hasattr(fastaObj, "isFASTA") and fastaObj.isFASTA:
+            if self.circularLength != None:
+                # Positions past the contig's end continue on from its start
+                start, end, length = self.start-1, self.end, self.circularLength
+                if start >= length:
+                    return fastaObj(self.contig, start-length, end-length)
+                return Sequence(self.ID, str(fastaObj(self.contig, start, length)) + str(fastaObj(self.contig, 0, end-length)))
             return fastaObj(self.contig, self.start-1, self.end) # counteract 1-based GFF3 numbering
         elif hasattr(fastaObj, "isSequence") and fastaObj.isSequence:
             return fastaObj[self.start-1:self.end] # counteract as well
@@ -328,6 +369,17 @@ class GFF3Feature:
             raise ValueError(f"Feature cannot be ordered by '{sequenceType}'; must be in the list '{ACCEPTED_TYPES}'")
         if not hasattr(self, sequenceType):
             raise ValueError(f"'{self.ID}' lacks any children with '{sequenceType}' type")
+        
+        # Handle features with an explicit order i.e., trans-splicing
+        orderedParts = self.ordered_parts(sequenceType)
+        if orderedParts != None:
+            sequence = ""
+            for subFeature in orderedParts: # each piece may be on a different strand
+                piece = Sequence(self.ID, str(subFeature.as_sequence(fastaObj)))
+                sequence += str(piece.reverse_complement() if subFeature.strand == "-" else piece)
+            return Sequence(self.ID, sequence, orderedParts[0].frame)
+        elif self.strand == "?":
+            raise ValueError(f"'{self.ID}' is trans-spliced but its {sequenceType} order is not known")
         
         # Get the sequence as a string
         startingFrame = None
@@ -381,6 +433,8 @@ class GFF3Graph:
         # "gene": None  # Gene is the top-level feature, no parent should be inferred
     }
     SEMICOLON_REGEX = re.compile(r";{2,}")
+    ID_REGEX = re.compile(r"(?:^|;)\s*ID=([^;]+)")
+    BINGE_TYPES = ["gene", "mRNA", "transcript", "exon", "CDS"] # feature types that BINge makes use of
     
     @staticmethod
     def format_attributes(attributes):
@@ -391,6 +445,12 @@ class GFF3Graph:
         '''
         # Run an initial cleaning of the string
         attributes = attributes.strip("\r\n\t; ")
+        
+        # Quickly handle the typical case where each ';' separates a single key=value pair
+        pairs = [ pair.split("=") for pair in attributes.split(";") ]
+        if all([ len(pair) == 2 for pair in pairs ]):
+            return dict(pairs)
+        
         multiSemiColons = sorted(set(GFF3Graph.SEMICOLON_REGEX.findall(attributes)), key=len, reverse=True)
         for multipleSemiColonString in multiSemiColons:
             attributes = attributes.replace(multipleSemiColonString, ";")
@@ -405,7 +465,7 @@ class GFF3Graph:
         
         return { splitAttributes[i]: splitAttributes[i+1] for i in range(0, len(splitAttributes)-(len(splitAttributes)%2), 2) }
     
-    def __init__(self, fileLocation, deduplicate=False):
+    def __init__(self, fileLocation, deduplicate=False, typesToParse=None):
         self.fileLocation = fileLocation
         self.ftypes = {} # stores ftype:[featureIDs...]
         self.parentFtypes = set() # stores keys in self.ftypes that point to parent-level features
@@ -417,7 +477,7 @@ class GFF3Graph:
         self._nclsIndex = None
         self._nclsMax = None
         
-        self.parse_gff3(self.fileLocation, deduplicate)
+        self.parse_gff3(self.fileLocation, deduplicate, typesToParse)
         self.isGFF3Graph = True # flag for easier type checking
     
     @property
@@ -445,16 +505,41 @@ class GFF3Graph:
         return f"{ftype}.{len(self.ftypes[ftype]) + 1}"
     
     def _get_unique_feature_id(self, inputID, separator="."):
-        ongoingCount = 1
         featureID = inputID
         while featureID in self.features:
-            featureID = f"{inputID}{separator}{ongoingCount}"
-            if not featureID in self.features:
-                break
-            ongoingCount += 1
+            self._idCounts[inputID] = self._idCounts.get(inputID, 0) + 1 # remembering this prevents recounting for each duplicate
+            featureID = f"{inputID}{separator}{self._idCounts[inputID]}"
         return featureID
     
-    def parse_gff3(self, gff3File, deduplicate=False):
+    def _skip_feature(self, attributes):
+        '''
+        Makes note of a feature which is not being parsed, so that its children are not mistaken
+        for having a parent that is missing from the file.
+        
+        Parameters:
+            attributes -- a string of the feature's attributes column.
+        '''
+        match = GFF3Graph.ID_REGEX.search(attributes)
+        if match:
+            featureID = match.group(1)
+            self._skippedIDs.add(featureID)
+            
+            # Remove any placeholder made for this feature if its children occurred first
+            if featureID in self.features and self.features[featureID].isInferred:
+                self.ftypes[self.features[featureID].ftype].remove(featureID)
+                del self.features[featureID]
+    
+    def _is_multiline(self, existingFeature, newFeature):
+        '''
+        The GFF3 specification has discontinuous features represented as multiple lines with the
+        same ID. We expect that behaviour of any feature type except for transcripts, as these
+        should instead have exon children. For those we want to see evidence that it's intentional
+        i.e., pieces are numbered, since mistakenly combining two transcripts gives a wrong sequence.
+        '''
+        return existingFeature.ftype == newFeature.ftype and existingFeature.contig == newFeature.contig \
+            and (not newFeature.ftype in ["mRNA", "transcript"] or (existingFeature.part != None and newFeature.part != None))
+    
+    def parse_gff3(self, gff3File, deduplicate=False, typesToParse=None):
         '''
         Parses a GFF3 file and populates the graph with features.
         
@@ -465,31 +550,73 @@ class GFF3Graph:
                            duplicate feature IDs should raise an error
                            (False) or if we should automatically
                            deduplicate feature IDs (True) to avoid errors
+            typesToParse -- (OPTIONAL) a list of strings indicating which feature
+                            types to parse, or None to parse all types; limiting
+                            this makes parsing substantially faster
         '''
         # Reset the graph
         self.fileLocation = gff3File
         self.ftypes = {}
         self.features = {}
         self.contigs = set()
+        self._idCounts = {}
+        self._skippedIDs = set()
+        
+        # Pause garbage collection
+        """This process makes millions of objects, none of which can be garbage yet. Having Python repeatedly
+        look through all of them would otherwise take as long as the parsing itself."""
+        gcWasEnabled = gc.isenabled()
+        gc.disable()
+        try:
+            self._parse_lines(typesToParse, deduplicate)
+        finally:
+            if gcWasEnabled:
+                gc.enable()
+        
+        # Raise an error if we parsed no valid GFF3 features
+        if len(self.features) == 0:
+            raise ValueError(f"'{self.fileLocation}' does not appear to be a valid GFF3 file; is it empty or improperly formatted?")
+    
+    def _parse_lines(self, typesToParse, deduplicate):
+        ftypeNames = {} # remembers the appropriate case of each ftype
+        circularContigs = {} # contig:length for those noted as being circular
         
         # Parse the GFF3 file into a graph structure
-        lineCount = 0
         with read_gz_file(self.fileLocation) as fileIn:
             for line in fileIn:
-                lineCount += 1
-                sl = line.strip("\r\n\t;'\" ").split("\t")
-                
                 # Skip filler and comment lines
-                if line.startswith("#") or len(sl) != 9:
+                if line.startswith("#"):
+                    continue
+                sl = line.strip("\r\n\t;'\" ").split("\t")
+                if len(sl) != 9:
                     continue
                 
                 # Extract information from this line
                 contig, source, ftype, start, end, \
                     score, strand, frame, attributes = sl
+                if not ftype in ftypeNames:
+                    ftypeNames[ftype] = GFF3Feature.make_ftype_case_appropriate(ftype)
+                ftype = ftypeNames[ftype]
+                
+                # Note circular contigs
+                if ftype == "region" and "Is_circular=true" in attributes:
+                    circularContigs[contig] = int(end)
+                
+                # Skip irrelevant feature types
+                if typesToParse != None and not ftype in typesToParse:
+                    self._skip_feature(attributes)
+                    continue
+                
                 start = int(start)
                 end = int(end)
-                ftype = GFF3Feature.make_ftype_case_appropriate(ftype)
+                if start > end: # occurs with trans-spliced mRNAs in NCBI GFF3s
+                    start, end = end, start
                 attributes = GFF3Graph.format_attributes(attributes)
+                
+                # Skip the children of irrelevant feature types e.g., lnc_RNA exons
+                if self._skippedIDs and ftype in ["exon", "CDS"] and "Parent" in attributes \
+                    and all([ x.strip() in self._skippedIDs for x in attributes["Parent"].split(",") ]):
+                        continue
                 
                 # Establish or populate tracking containers
                 self.ftypes.setdefault(ftype, [])
@@ -513,6 +640,9 @@ class GFF3Graph:
                                       start=start, end=end, strand=strand,
                                       source=source, score=score, frame=frame, attributes=attributes,
                                       contig=contig, children=[], parents=parentIDs)
+                
+                if contig in circularContigs and end > circularContigs[contig]:
+                    feature.circularLength = circularContigs[contig]
                 
                 # Index the feature if it doesn't already exist
                 if not featureID in self.features:
@@ -545,6 +675,14 @@ class GFF3Graph:
                         existingFeature.isInferred = False # turn off flag since we found the feature
                         self.add(existingFeature) # re-add to ensure parents are updated correctly
                     
+                    # Handle features that are split over multiple lines
+                    elif self._is_multiline(existingFeature, feature):
+                        existingFeature.start = min(existingFeature.start, start)
+                        existingFeature.end = max(existingFeature.end, end)
+                        if existingFeature.strand != feature.strand:
+                            existingFeature.strand = "?"
+                        self._add_to_parents(existingFeature, feature.parents.difference(existingFeature.parents))
+                    
                     # Handle truly duplicated features
                     else:
                         if deduplicate:
@@ -553,10 +691,6 @@ class GFF3Graph:
                             self.add(feature)
                         else:
                             raise DuplicateFeatureError(f"Feature ID '{featureID}' occurs more than once in file '{self.fileLocation}'")
-        
-        # Raise an error if we parsed no valid GFF3 features
-        if len(self.features) == 0:
-            raise ValueError(f"'{self.fileLocation}' does not appear to be a valid GFF3 file; is it empty or improperly formatted?")
     
     def add(self, feature):
         # Store a new feature within the graph
@@ -565,11 +699,17 @@ class GFF3Graph:
             self.ftypes[feature.ftype].append(feature.ID)
             self.features[feature.ID] = feature
         
+        self._add_to_parents(feature, feature.parents)
+    
+    def _add_to_parents(self, feature, parentIDs):
         # Update graph features with parent-child relationships
-        for parentID in feature.parents:
+        for parentID in list(parentIDs):
             # Associate the feature with its existing parents
             if parentID in self.features:
                 self.features[parentID].add_child(feature)
+            # Ignore parents that we have intentionally not parsed
+            elif parentID in self._skippedIDs:
+                continue
             # Create a placeholder for the parent if it doesn't exist
             else:
                 if feature.ftype in GFF3Graph.PARENT_INFERENCE:
@@ -659,6 +799,10 @@ class GFF3Graph:
                 for featureID in self.ftypes[subftype]:
                     feature = self.features[featureID]
                     
+                    # Skip features which gff3_to_fasta() is unable to produce a sequence for
+                    if feature.isUnresolvable:
+                        continue
+                    
                     # Render a CDS coordinates list from the CDS features
                     try:
                         cdsCoords = sorted([ [f.start, f.end, f.frame] for f in feature.CDS ])
@@ -732,7 +876,7 @@ class GmapGFF3:
         
         # Get the GMAP alignment quality attributes
         for attribute in attributes.split(";"):
-            key, value = attribute.split("=")
+            key, value = attribute.split("=", maxsplit=1)
             if key in ["identity", "coverage"]:
                 dataDict[key] = float(value)
             elif key == "indels":
@@ -759,9 +903,11 @@ class GmapGFF3:
         with GMAP output.
         '''
         thisAlignment = []
+        hasHeader = False
         with open(self.fileLocation, "r") as fileIn:
             for line in fileIn:
                 sl = line.rstrip("\t\r\n ").split("\t")
+                hasHeader = hasHeader or line.startswith("##gff-version")
                 
                 # Skip comment / irrelevant lines
                 if line.startswith("#") or len(sl) != 9: # gff3 lines are always 9 long
@@ -785,6 +931,8 @@ class GmapGFF3:
         # Yield the last feature in the GFF3
         if thisAlignment != []:
             dataDict = GmapGFF3._build_data_to_yield(thisAlignment)
+        elif hasHeader: # the aligner ran properly, but none of its sequences could be aligned
+            return
         else:
             raise ValueError(f"'{self.fileLocation}' does not appear to be a valid GFF3 file; is it empty or improperly formatted?")
         yield dataDict

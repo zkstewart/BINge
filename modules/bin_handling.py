@@ -25,7 +25,7 @@ class CollectionSeedProcess(ReturningProcess):
 
         # Seed bin collection if GFF3 is available
         if gff3File != None:
-            gff3Obj = GFF3Graph(gff3File)
+            gff3Obj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
 
             for mrnaID, contig, strand, exon, cds in gff3Obj.binge_iterator(isMicrobial):
                 # Create a bin for each exon feature
@@ -171,7 +171,8 @@ class GmapBinProcess(ReturningProcess):
                     thisBlockID, thisBlockData = dataDict["Name"], [dataDict]
 
             # Process the last block of data
-            GmapBinProcess.process_block(thisBlockData, seqLenDict, binCollection, queryPrefix)
+            if thisBlockData != None: # can occur if no sequences aligned
+                GmapBinProcess.process_block(thisBlockData, seqLenDict, binCollection, queryPrefix)
         
         return binCollection
 
@@ -323,7 +324,7 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
                                     "rerun initialise before attempting to cluster!")
         
         # Get all GMAP files associated with this genome
-        "auto_gmapping() names files as '{queryPrefix}_to_{genomePrefix}_gmap.gff3'"
+        "auto_gmapping() names files as '{queryPrefix}_to_{genomePrefix}_gmap.gff3'; auto_minimapping() is similar"
         thisGmapFiles = [
             [os.path.basename(gmFile).split("_to_")[0], gmFile]
             for gmFile in gmapFiles if f"to_{genomePrefix}_" in gmFile # .ok flags were checked by BINge.py

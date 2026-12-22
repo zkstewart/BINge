@@ -298,12 +298,10 @@ def parse_gff3_gene_clusters(gff3File, noMRNA=False):
             
             if ftype == "gene":
                 geneID = attributes.get("ID", f"gene.{len(genes) + 1}")
-                if geneID in genes:
-                    raise DuplicateFeatureError(f"Feature ID '{geneID}' occurs more than once in file '{gff3File}'")
-                genes[geneID] = []
+                genes.setdefault(geneID, []) # genes can be split over multiple lines e.g., if trans-spliced
             elif ftype == "mrna":
                 mrnaID = attributes.get("ID", f"mRNA.{len(mrnaParents) + 1}")
-                if mrnaID in mrnaParents:
+                if mrnaID in mrnaParents and not "part" in attributes: # likewise, but only if the pieces are numbered
                     raise DuplicateFeatureError(f"Feature ID '{mrnaID}' occurs more than once in file '{gff3File}'")
                 mrnaParents[mrnaID] = [ x.strip() for x in attributes["Parent"].split(",") ] \
                     if "Parent" in attributes else []
