@@ -31,6 +31,7 @@ class GFF3Feature:
         self.children = children
         self.parents = parents
         self.isInferred = isInferred # flag for checking if this feature was parsed or inferred
+        self.originalID = ID # .ID can be changed to make it unique e.g., where a CDS is split over multiple lines
         self.circularLength = None # set if this feature extends past the end of a circular contig
         self.isGFF3Feature = True # flag for easier type checking
     
@@ -313,6 +314,39 @@ class GFF3Feature:
         match = GFF3Feature.PART_REGEX.match(self._attributes.get("part", "")) if self._attributes else None
         return int(match.group()) if match else None
     
+    def sequence_children(self, sequenceType):
+        '''
+        Microbial genes can directly have several CDS as children, being alternative products like when
+        a second start codon is used. These should not be joined together, so we use just the longest one.
+        Alternatives are identified by their overlap, since the pieces of a single CDS don't always
+        share the same ID.
+        
+        Parameters:
+            sequenceType -- a string indicating the type of children to obtain i.e., "CDS" or "exon".
+        Returns:
+            children -- a list of the children which make up this feature's sequence.
+        '''
+        children = getattr(self, sequenceType, [])
+        if self.ftype != "gene" or sequenceType != "CDS" or len(children) < 2:
+            return children
+        
+        # Group the pieces of each CDS
+        groups = {}
+        for child in children:
+            groups.setdefault(child.originalID, []).append(child)
+        length = lambda group: sum([ child.end - child.start + 1 for child in group ])
+        
+        # Retain CDS, longest first, that aren't an alternative of one we've already retained
+        retained = []
+        for group in sorted(groups.values(), key=length, reverse=True): # sort is stable; ties go to the first in the file
+            overlap = sum([
+                max(0, min(x.end, y.end) - max(x.start, y.start) + 1)
+                for x in group for y in retained
+            ])
+            if overlap < length(group) / 2: # the pieces of one CDS may overlap slightly with ribosomal slippage
+                retained.extend(group)
+        return retained
+    
     def ordered_parts(self, sequenceType):
         '''
         Parameters:
@@ -321,8 +355,9 @@ class GFF3Feature:
             orderedParts -- a list of children ordered by their 'part' number, or None if
                             the children do not have an explicit order.
         '''
-        parts = { child.part: child for child in getattr(self, sequenceType, []) }
-        if None in parts or len(parts) == 0 or len(parts) != len(getattr(self, sequenceType)):
+        children = self.sequence_children(sequenceType)
+        parts = { child.part: child for child in children }
+        if None in parts or len(parts) == 0 or len(parts) != len(children):
             return None
         return [ parts[number] for number in sorted(parts) ]
     
@@ -384,7 +419,7 @@ class GFF3Feature:
         # Get the sequence as a string
         startingFrame = None
         sequence = ""
-        for subFeature in sorted(getattr(self, sequenceType), key = lambda x: (x.start, x.end)):
+        for subFeature in sorted(self.sequence_children(sequenceType), key = lambda x: (x.start, x.end)):
             sequence += str(subFeature.as_sequence(fastaObj))
             if startingFrame == None: # capture the first frame for +ve strand features
                 startingFrame = subFeature.frame
@@ -805,7 +840,8 @@ class GFF3Graph:
                     
                     # Render a CDS coordinates list from the CDS features
                     try:
-                        cdsCoords = sorted([ [f.start, f.end, f.frame] for f in feature.CDS ])
+                        feature.CDS # raises an error if absent
+                        cdsCoords = sorted([ [f.start, f.end, f.frame] for f in feature.sequence_children("CDS") ])
                     except:
                         # Handle CDS feature absence via warning
                         if not warnedOnce:
