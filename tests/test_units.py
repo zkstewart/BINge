@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import os, sys, contextlib, gzip, io, pickle, random, shutil, subprocess, unittest
+import os, sys, argparse, contextlib, gzip, io, pickle, random, shutil, subprocess, unittest
 from pathlib import Path
 from itertools import combinations
 from types import SimpleNamespace
@@ -15,10 +15,12 @@ from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
 from modules.placement import PlacementProcess, GenomePlacements, get_placements
 from modules.overlaps import cluster_by_overlap
+from modules.orthologs import get_placed_genomes, get_cluster_genomes, find_orthologous_clusters, \
+    join_orthologous_clusters
 from modules.clustering import search_binned_sequences, find_unbinned_chimeras, join_unbinned_clusters
 from modules.gmap_handling import GMAP
 from modules.gff3fasta import FASTA
-from modules.minimap2 import Minimap2
+from modules.minimap2 import Minimap2, warn_if_memory_limited
 from modules.parsing import BINge_Results, load_sequence_length_index, write_chimeras, parse_chimeras
 from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
@@ -26,7 +28,9 @@ from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
     check_for_duplicates, check_for_seqid_consistency, raise_if_outdated, \
     _locate_raw_or_filtered_results, _set_aligner, _warn_if_salmon_outdated
-from BINge_post import concatenate_sequences
+from BINge import print_summary
+from BINge_post import concatenate_sequences, determine_if_1x_filter, determine_if_expressed
+from modules.cli import ParagraphHelpFormatter, is_expected_error
 from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
 from utilities.evaluate_read_separability import find_shared_reads, group_genes, hash_reads
 from tests.evaluate_vertebrates_clustering import parse_orthologs
@@ -2215,6 +2219,95 @@ class TestJoinUnbinned(unittest.TestCase):
         self.assertEqual(search_binned_sequences({("a", "b")}, {}, None, None, 1, None, None), {})
         self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, 90.0), {})
 
+class TestOrthologs(unittest.TestCase):
+    @staticmethod
+    def _mutate(seq, every, offset=0):
+        "Substitutes one in this many amino acids"
+        letters = "ACDEFGHIKLMNPQRSTVWY"
+        return "".join( letters[(letters.index(x) + 7) % 20] if i % every == offset else x for i, x in enumerate(seq) )
+    
+    def test_get_genomes(self):
+        # Arrange
+        placementsList = []
+        for names in [["a", "b"], ["b", "b"], ["c"]]:
+            placements = GenomePlacements()
+            for name in names:
+                placements.add(("annotations1", name), "chr1", "+", [(1, 10)])
+            placements.finalise()
+            placementsList.append(placements)
+        
+        # Act
+        placedGenomes = get_placed_genomes(placementsList)
+        clusterGenomes = get_cluster_genomes({0: {("annotations1", "a"), ("annotations1", "c")}, 5: {("annotations1", "b")},
+                                              6: {("annotations1", "unplaced")}}, placedGenomes)
+        
+        # Assert
+        self.assertEqual({ seqID: x for (_, seqID), x in placedGenomes.items() }, {"a": 0b001, "b": 0b011, "c": 0b100})
+        self.assertEqual(clusterGenomes, {0: 0b101, 5: 0b011, 6: 0})
+    
+    def test_join_orthologous_clusters(self):
+        join = join_orthologous_clusters
+        self.assertEqual(join({0: 1, 1: 2}, {(0, 1): 50}), {1: 0})
+        self.assertEqual(join({0: 1, 1: 1}, {(0, 1): 50}), {}, "Shouldn't join if they were both placed on a genome")
+        self.assertEqual(join({0: 1, 1: 3}, {(0, 1): 50}), {})
+        self.assertEqual(join({0: 1, 1: 2, 2: 4}, {(0, 2): 50, (1, 2): 90}), {1: 0, 2: 0}, "Should follow a chain of joins")
+        self.assertEqual(join({0: 1, 1: 2, 2: 2}, {(0, 1): 50, (0, 2): 90}), {2: 0}, "Should prioritise the most similar")
+        self.assertEqual(join({0: 1, 1: 2, 2: 1}, {(0, 1): 90, (1, 2): 50}), {1: 0},
+                         "Clusters 0 and 2 are on the same genome, and can't be joined through cluster 1")
+        self.assertEqual(join({0: 0, 1: 0, 2: 7}, {(0, 2): 90, (1, 2): 80}), {1: 0, 2: 0}, "Clusters that weren't placed can join any")
+        self.assertEqual(join({}, {}), {})
+    
+    def _find(self, clusters, clusterGenomes, proteins):
+        "clusters have values of (input file, sequence ID) tuples, and proteins has the sequence for each ID"
+        mmseqs = shutil.which("mmseqs")
+        if mmseqs == None:
+            self.skipTest("MMseqs2 is not installed")
+        cleanup_working_directory()
+        fastaFiles = {}
+        for prefix, seqID in sorted(set().union(*clusters.values())):
+            fastaFiles.setdefault(prefix, []).append(f">{seqID}\n{proteins[seqID]}\n")
+        for prefix, entries in fastaFiles.items():
+            with open(os.path.join(workDir, f"{prefix}.aa"), "w") as fileOut:
+                fileOut.write("".join(entries))
+        records = FastaCollection([ os.path.join(workDir, f"{prefix}.aa") for prefix in fastaFiles ])
+        before = set(os.listdir(workDir))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = find_orthologous_clusters(clusters, clusterGenomes, records, os.path.dirname(mmseqs), 1,
+                                               os.path.join(workDir, "mmseqs_tmp"), workDir)
+        self.assertEqual(set(os.listdir(workDir)) - before - {"mmseqs_tmp"}, set(), "Temporary files should be cleaned up")
+        return set(result), output.getvalue().count("searching for orthologs")
+    
+    def test_find_orthologous_clusters(self):
+        # Arrange
+        random.seed(8)
+        gene1, gene2, gene3 = ( "M" + "".join(random.choices("ACDEFGHIKLMNPQRSTVWY", k=300)) for _ in range(3) )
+        proteins = {
+            "human1": gene1, "human1_paralog": self._mutate(gene1, 3), "human2": gene2,
+            "mouse1": self._mutate(gene1, 4), "mouse1_short": gene1[:50], "mouse2": self._mutate(gene2, 4), "mouse3": gene3,
+            "mouse_partial": gene2[:100] + "".join(random.choices("ACDEFGHIKLMNPQRSTVWY", k=300))
+        }
+        h = lambda x: ("annotations1", f"human{x}")
+        m = lambda x: ("annotations2", f"mouse{x}")
+        
+        # Act & Assert
+        clusters = {0: {h("1")}, 1: {h("1_paralog")}, 2: {h("2")}, 3: {m("1"), m("1_short")}, 4: {m("2")}, 5: {m("3")}}
+        apart = {0: 1, 1: 1, 2: 1, 3: 2, 4: 2, 5: 2}
+        self.assertEqual(self._find(clusters, apart, proteins), ({(0, 3), (2, 4)}, 1), "Paralog and unrelated gene should not match")
+        
+        "A sequence which matches only part of another isn't an ortholog"
+        self.assertEqual(self._find({0: {h("2")}, 1: {m("_partial")}}, {0: 1, 1: 2}, proteins)[0], set())
+        
+        "The best match is already in the same cluster"
+        self.assertEqual(self._find({0: {h("1"), m("1")}, 1: {h("1_paralog")}}, {0: 0, 1: 0}, proteins)[0], set())
+        
+        "There's no need to search if clusters are on every genome, unless they match one that is on none"
+        self.assertEqual(self._find(clusters, { x: 3 for x in clusters }, proteins), (set(), 0))
+        self.assertEqual(self._find(clusters, {**{ x: 3 for x in clusters }, 3: 0}, proteins), ({(0, 3)}, 2))
+        
+        "Orthologs can't be found within one file"
+        self.assertEqual(self._find({0: {h("1")}, 1: {h("1_paralog")}}, {0: 0, 1: 0}, proteins), (set(), 0))
+
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):
         # Arrange
@@ -2571,6 +2664,164 @@ class TestReadSeparability(unittest.TestCase):
         self.assertEqual(output["Number of genes missing from clusters"], "1")
         self.assertEqual(float(output["Adjusted Rand Index Score"]), 1.0)
 
+class TestClusterFilter(unittest.TestCase):
+    A, B, C = [ ("annotations1", x) for x in "abc" ]
+    RECORDS = {A: "A" * 1000, B: "A" * 1000, C: "A" * 100}
+    
+    def test_1x_coverage(self):
+        "Coverage should be combined for all sequences in a cluster"
+        has1x = lambda countsDict: determine_if_1x_filter(countsDict, self.RECORDS, 100)
+        self.assertTrue(has1x({self.A: [10]}))
+        self.assertTrue(has1x({self.A: [5, 5]}), "Samples should be combined")
+        self.assertFalse(has1x({self.A: [9]}))
+        self.assertTrue(has1x({self.A: [5], self.B: [5]}), "Reads can be divided between isoforms")
+        self.assertFalse(has1x({self.A: [4], self.B: [5]}))
+        self.assertTrue(has1x({self.C: [1]}))
+        self.assertFalse(has1x({}), "Salmon might not have reported on any sequences")
+    
+    def test_expressed(self):
+        self.assertTrue(determine_if_expressed({self.A: [11]}, 10))
+        self.assertFalse(determine_if_expressed({self.A: [10]}, 10))
+        self.assertFalse(determine_if_expressed({self.A: [11, 0, 5]}, 10), "Should need two samples")
+        self.assertTrue(determine_if_expressed({self.A: [11, 0, 11]}, 10))
+        self.assertTrue(determine_if_expressed({self.A: [6, 6], self.B: [6, 6]}, 10), "Reads can be divided between isoforms")
+        self.assertFalse(determine_if_expressed({}, 10))
+    
+    def _filter(self, unbinned, quants, blast={}, length=600):
+        "Runs 'filter' for clusters containing sequences with these lengths; quants has one dictionary for each sample"
+        # Arrange
+        cleanup_working_directory()
+        locations = Locations(workDir)
+        make_working_directory(locations)
+        os.makedirs(locations.blastDir)
+        fasta = os.path.join(workDir, "input")
+        for suffix in ["mrna", "cds", "aa"]:
+            with open(f"{fasta}.{suffix}", "w") as fileOut:
+                fileOut.write("".join( f">{seqID}\n{'A' * n}\n" for cluster in unbinned for seqID, n in cluster.items() ))
+        transcriptome = Transcriptome(1, locations, mrnaFasta=f"{fasta}.mrna", cdsFasta=f"{fasta}.cds", protFasta=f"{fasta}.aa")
+        transcriptome.extract_sequences(1) # translationTable==1; need to extract to set .ok flags
+        inputs_to_json(locations, [], [], [transcriptome], False)
+        
+        results = BINge_Results()
+        results.unbinned = { i: { ("transcriptome1", seqID) for seqID in cluster } for i, cluster in enumerate(unbinned) }
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
+        results.write(clusterFile)
+        open(clusterFile + ".ok", "w").close()
+        write_chimeras(os.path.join(locations.analysisDir, locations.chimeraFile), set())
+        
+        blastFile = os.path.join(locations.blastDir, locations.blastFile)
+        with open(blastFile, "w") as fileOut:
+            fileOut.write("".join( f"transcriptome1::{seqID}\thit\t0.9\t100\t0\t0\t1\t100\t1\t100\t{evalue}\t200\n" for seqID, evalue in blast.items() ))
+        open(blastFile + ".ok", "w").close()
+        for i, quant in enumerate(quants):
+            sampleDir = os.path.join(locations.salmonDir, f"sample{i}")
+            os.makedirs(sampleDir)
+            open(sampleDir + ".ok", "w").close()
+            with open(os.path.join(sampleDir, "quant.sf"), "w") as fileOut:
+                fileOut.write("Name\tLength\tEffectiveLength\tTPM\tNumReads\n")
+                fileOut.write("".join( f"transcriptome1::{seqID}\t1\t1\t1\t{n}\n" for seqID, n in quant.items() ))
+        
+        # Act
+        returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "BINge_post.py"), "filter", "-d", workDir, "--useSalmon",
+                                                     "--readLength", "100", "--length", str(length)] + (["--useBLAST"] if blast else []))
+        self.assertEqual((returncode, stderr), (0, ""))
+        filtered = BINge_Results()
+        filtered.parse(os.path.join(locations.filterDir, locations.filteredClusterFile))
+        return sorted(filtered.unbinned)
+    
+    def test_filter_program(self):
+        clusters = [{"a": 900}, {"b": 900}, {"c": 900, "d": 900}]
+        self.assertEqual(self._filter(clusters, [{"a": 9, "b": 8, "c": 5, "d": 4}]), [0, 2],
+                         "Isoforms should have their coverage combined")
+        self.assertEqual(self._filter(clusters, [{"a": 0, "b": 0, "c": 0, "d": 0}], blast={"b": 1e-50}), [1],
+                         "BLAST hits should be retained regardless of coverage")
+    
+    def test_sequences_missing_from_salmon(self):
+        "Read counts should be compared to the length of the right sequence, even if salmon left some out"
+        clusters = [{"short": 100, "very_long": 5000}, {"x": 900}]
+        self.assertEqual(self._filter(clusters, [{"very_long": 10, "x": 9}]), [1], "10 reads can't cover 5000 bp")
+
+class TestCommandLine(unittest.TestCase):
+    def test_help_formatting(self):
+        parser = argparse.ArgumentParser(prog="x", formatter_class=ParagraphHelpFormatter, description="""Intro which
+        continues.
+        
+        1) first item
+        which continues
+        2) second item
+        
+        
+        Note 1: a note""")
+        helpText = parser.format_help()
+        self.assertIn("Intro which continues.\n\n1) first item which continues\n2) second item\n\nNote 1: a note\n\noptions", helpText)
+        with patch.dict(os.environ, {"COLUMNS": "30"}):
+            self.assertIn("1) first item which\n   continues\n", parser.format_help())
+        self.assertTrue(all( len(line) <= 79 for line in helpText.splitlines() ))
+    
+    def test_expected_errors(self):
+        "Only errors that BINge raises on purpose should have their traceback hidden"
+        def catch(function, *args):
+            try:
+                function(*args)
+            except Exception as error:
+                return is_expected_error(error)
+            self.fail("Should have raised an error")
+        
+        self.assertTrue(catch(_locate_raw_or_filtered_results, Locations(baseDir)))
+        self.assertTrue(catch(run_program, [sys.executable, "-c", "import sys; sys.exit(1)"], "test"))
+        self.assertFalse(catch(open, "/does/not/exist"), "Unexpectedly missing file")
+        self.assertFalse(catch(int, "x"))
+        self.assertFalse(catch(lambda: {}["x"]))
+    
+    def test_error_messages(self):
+        for program, args in [("BINge.py", ["cluster", "-d", "/does/not/exist"]), ("BINge_post.py", ["dge", "-d", "/does/not/exist"])]:
+            returncode, _, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, program)] + args)
+            self.assertEqual(returncode, 1)
+            self.assertTrue(stderr.startswith("ERROR: "), stderr)
+            self.assertNotIn("Traceback", stderr)
+    
+    def test_memory_warning(self):
+        # Arrange
+        cleanup_working_directory()
+        genomes = []
+        for i, length in enumerate([100000000, 3300000000]):
+            with open(os.path.join(workDir, f"genome{i+1}.lengths.pkl"), "wb") as fileOut:
+                pickle.dump({"chr1": length}, fileOut)
+            genomes.append(SimpleNamespace(prefix=f"genome{i+1}", directory=workDir))
+        def warning(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                warn_if_memory_limited(*args)
+            return output.getvalue()
+        
+        # Act & Assert
+        self.assertIn("'genome2' (3.3 Gb) is expected to need at least 23 GB", warning(genomes, 32))
+        self.assertEqual(warning(genomes, 128), "")
+        self.assertEqual(warning(genomes[:1], 8), "")
+        warning(genomes) # should work with the computer's actual memory
+    
+    def test_summary(self):
+        # Arrange
+        cleanup_working_directory()
+        gff3File = os.path.join(workDir, "a.gff3")
+        with open(gff3File, "w") as fileOut:
+            for gene in ["g1", "g2"]:
+                fileOut.write(f"chr1\tx\tgene\t1\t9\t.\t+\t.\tID={gene}\n")
+                for mrna in ["a", "b"]:
+                    fileOut.write(f"chr1\tx\tmRNA\t1\t9\t.\t+\t.\tID={gene}{mrna};Parent={gene}\n")
+        results = BINge_Results()
+        results.binned = {0: {("annotations1", "g1a"), ("transcriptome1", "t1")}, 1: {("transcriptome1", "t2")}}
+        results.unbinned = {2: [("transcriptome1", "t3")]}
+        chimeras = {("annotations1", x) for x in ["g1b", "g2a", "g2b"]} | {("transcriptome1", "t4")}
+        
+        # Act
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            print_summary(results, chimeras, [SimpleNamespace(prefix="annotations1", gff3=gff3File), SimpleNamespace(prefix="genome1", gff3=None)], False)
+        
+        # Assert
+        self.assertEqual([ int(line.split(": ")[1]) for line in output.getvalue().splitlines() ], [2, 3, 1, 1, 1, 4, 1])
+
 class TestExternalPrograms(unittest.TestCase):
     'External program messages change between versions, so success should be judged by exit code alone'
     def test_success_with_stderr(self):
@@ -2583,6 +2834,14 @@ class TestExternalPrograms(unittest.TestCase):
             run_program([sys.executable, "-c", code], "salmon quant")
         for text in ["salmon quant", "exit code 3", "details", "writing results to x"]:
             self.assertIn(text, str(context.exception))
+    
+    def test_memory_hint(self):
+        "Programs that are killed for using too much memory should have this explained"
+        for code, expected in [("import os; os.kill(os.getpid(), 9)", True), ("import sys; print('[morecore] insufficient memory', file=sys.stderr); sys.exit(1)", True),
+                               ("import sys; sys.exit(1)", False)]:
+            with self.assertRaises(ExternalProgramError) as context:
+                run_program([sys.executable, "-c", code], "test")
+            self.assertEqual("ran out of memory" in str(context.exception), expected)
     
     def test_stdin_stdout(self):
         'Files should be passed through a program, including where locations contain spaces'

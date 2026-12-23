@@ -95,7 +95,9 @@ Versions before 1.3.0 put results in folders with names like `run_379df7a68ec7f3
 The [Performance wiki page](https://github.com/zkstewart/BINge/wiki/Performance) compares the current version of BINge to that used around the time of its publication, and explains how to repeat these evaluations. The scripts for doing so are found in the `utilities` folder.
 
 ## Choosing an aligner
-As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar results for closely related species, and minimap2 is many times faster. You should consider using GMAP if your species are distantly related (e.g., human and mouse), since it aligns more of their genes to each other. Also use GMAP if you want to reproduce or add to results from an older version of BINge.
+As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give similar results, and minimap2 is many times faster. If you want to reproduce or add to results from an older version of BINge, use GMAP.
+
+minimap2 needs about 2 GB of memory plus 6.5 GB for every billion bases in your largest genome. It can use several more for each thread if your sequences have large introns, as is the case for human. BINge will warn you if your computer might not have enough.
 
 Each working directory can only contain the alignments of one program. If you want to try the other aligner, initialise a new directory.
 
@@ -104,6 +106,11 @@ Sequences which can't be placed in any of your genomes are clustered with each o
 
 ## How sequences are clustered
 Sequences are clustered if they overlap each other by more than half (on average) in the genomes they are placed on. There are no parameters to tune for this; the `--clusterVoteThreshold` of previous versions will be ignored if you specify it.
+
+## Orthologs of distantly related species
+Genes from distantly related species often can't be placed on each other's genomes. Some are too different to align at all (e.g., most genes of human and zebrafish), whereas others align but not well enough for BINge to trust their location (e.g., many genes of human and mouse). BINge will hence join clusters if their proteins are the best match of each other among the sequences of each input file. This is only done for clusters that have no genome in common, since the locations of their sequences are otherwise better evidence of whether they are the same gene.
+
+This works best when your annotations are mostly complete. If a gene's true ortholog is missing from your input files, the gene might be joined to a relative of it instead. This is mainly a concern for species that are as different as human and zebrafish.
 
 ## Chimeras
 Some sequences incorrectly contain more than one gene, which can happen during gene prediction or transcriptome assembly. BINge does not cluster these chimeras, since reads from one gene would be counted towards the other. They're listed in the file `BINge_chimeras.tsv` alongside your clustering results.

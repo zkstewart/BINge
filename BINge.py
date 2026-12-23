@@ -16,7 +16,11 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+from modules.cli import ParagraphHelpFormatter, run_main
+from modules.gff3 import parse_gff3_gene_clusters
 from modules.placement import PlacementProcess, get_placements
+from modules.orthologs import get_placed_genomes, get_cluster_genomes, find_orthologous_clusters, \
+    join_orthologous_clusters
 from modules.overlaps import cluster_by_overlap
 from modules.gmap_handling import auto_gmapping
 from modules.minimap2 import auto_minimapping
@@ -105,6 +109,38 @@ def get_unbinned_sequence_ids(clusterDict, chimeras, transcriptRecords):
     binnedIDs = set().union(*clusterDict.values(), chimeras)
     return set( seqKey for seqKey in transcriptRecords if seqKey not in binnedIDs )
 
+def print_summary(bingeResults, chimeras, genomes, isMicrobial):
+    '''
+    Prints an overview of clustering results.
+    
+    Parameters:
+        bingeResults -- a BINge_Results object.
+        chimeras -- a set of sequence keys i.e., (prefix, seqID) tuples for sequences that were
+                    left out of clusters.
+        genomes -- a list of TargetGenome and AnnotatedGenome objects.
+        isMicrobial -- a boolean indicating whether the genomes are microbial or not.
+    '''
+    numSeqs = lambda clusters: sum( len(seqKeys) for seqKeys in clusters.values() )
+    numShared = sum( len({ prefix for prefix, _ in seqKeys }) > 1 for _, seqKeys in bingeResults )
+    
+    # Find annotated genes which had all of their sequences left out
+    clustered = { seqKey for _, seqKeys in bingeResults for seqKey in seqKeys }
+    numMissing = 0
+    for genome in genomes:
+        if genome.gff3 != None and any( prefix == genome.prefix for prefix, _ in chimeras ):
+            geneDict, _, _ = parse_gff3_gene_clusters(genome.gff3, isMicrobial)
+            chimericGenes = { gene for seqID, gene in geneDict.items() if (genome.prefix, seqID) in chimeras }
+            clusteredGenes = { gene for seqID, gene in geneDict.items() if (genome.prefix, seqID) in clustered }
+            numMissing += len(chimericGenes.difference(clusteredGenes))
+    
+    print(f"# Number of binned clusters: {len(bingeResults.binned)}")
+    print(f"# Number of sequences in binned clusters: {numSeqs(bingeResults.binned)}")
+    print(f"# Number of unbinned clusters: {len(bingeResults.unbinned)}")
+    print(f"# Number of sequences in unbinned clusters: {numSeqs(bingeResults.unbinned)}")
+    print(f"# Number of clusters with sequences from several input files: {numShared}")
+    print(f"# Number of chimeras left out of clusters: {len(chimeras)}")
+    print(f"# Number of annotated genes left out since all their sequences are chimeras: {numMissing}")
+
 ## Main
 def main():
     showLongArgs = '--help-long' in sys.argv
@@ -116,6 +152,7 @@ def main():
     
     # Help messages
     initShort = """Quick notes for the use of BINge 'initialise':
+    
     1) if providing GFF3 as input (--ig), only protein-coding mRNA features will be handled; input
     FASTA file(s) given to --ix are similarly expected to be nucleotide CDS or mRNA sequences.
     2) when providing GFF3 as input to -i or --ig, you must also specify the genome FASTA it's associated
@@ -128,28 +165,29 @@ def main():
     initLong = """BINge operates by aligning all input files (--ig, --ix) against all genomes (-i). In
     doing so, orthology will be implicitly inferred for sequences based on their best alignment
     position across the input genomes with overlapping sequences clustering together.
-    ###
+    
     Note 1: You should try to provide a genome file for each species you've used in the --ig/--ix
     arguments or, minimally, provide the most closely related genome for each one. This isn't
     strictly necessary but you should try to do this if possible.
-    ###
+    
     Note 2: If you provide a GFF3 in the --ig argument, you must indicate the genome FASTA it
     is associated with by linking the files together as a single string. For example you might
     provide inputs like '--ig annotation.gff3,reference.fasta'
-    ###
+    
     Note 3: If you provide transcriptome FASTAs in the --ix argument, you should provide them
     as individual mRNA/CDS sequences or as trios of mRNA/CDS/protein files with ',' separator.
     For example you might provide inputs like '--ix mRNA.fasta,CDS.fasta,protein.fasta'
-    ###
+    
     Note 4: Similarly, for genome FASTAs given in the -i argument, you should either provide the
     genome on its own, or alongside its annotation GFF3. For example here you might provide inputs
     like '-i genome1.fasta genome2.gff3,genome2.fasta'; by providing a GFF3 alongside the
-    genome it will pre-seed the bins along this genome based on the annotation. If the annotation
-    is of a reasonable standard this is expected to make BINge perform better.
-    ###
+    genome it will use the annotation to locate these genes, instead of aligning them to their own
+    genome. If the annotation is of a reasonable standard this is expected to make BINge perform better.
+    
     """
     
     clusterShort = """Quick notes for the use of BINge 'cluster':
+    
     1) Unbinned sequences will be cascade clustered using MMseqs2 by default which is
     recommended; you can choose Linclust if desired.
     2) Many parameters are hidden in this short help format since their defaults are adequate;
@@ -158,24 +196,29 @@ def main():
     
     clusterLong = """BINge 'cluster' follows on from 'initialise' and performs the clustering
     analysis.
-    ###
+    
     Note 1: BINge requires you to install minimap2 (or GMAP) and MMseqs2.
-    ###
+    
     Note 2: Sequences which do not align against the genome are considered to be "unbinned".
     These will be clustered with MMseqs2 cascaded clustering by default, which is the recommended
     choice. You can use Linclust (also okay, trades some accuracy for some speed) if wanted.
-    ###
+    
     Note 3: After unbinned sequences have been clustered with each other, MMseqs2 is used to find
     if they belong to a binned cluster. The amount of similarity needed for this is learned from
     how well your sequences align to the genomes of other species. The --identity parameter of
     previous versions is no longer needed and will be ignored.
-    ###
+    
     Note 4: Sequences are clustered if they overlap each other in the genome(s) by more than half
     on average. The --clusterVoteThreshold parameter of previous versions is no longer needed and
     will be ignored. Sequences that contain more than one gene (chimeras) are not clustered, and
     are instead listed in their own file.
-    ###
-    Note 5: You're seeing the --help-long format of this message, which means you may want to
+    
+    Note 5: Clusters are joined if they were not placed on any of the same genomes, but their proteins
+    are the best match of each other. This allows for the orthologs of distantly related species
+    to be clustered. It is less reliable if many genes are missing from your annotations, since a
+    gene might be joined to a relative of its ortholog if the ortholog itself is absent.
+    
+    Note 6: You're seeing the --help-long format of this message, which means you may want to
     configure the way clustering of unbinned sequences works. Behavioural parameters of several
     features can be tuned here, but the defaults are expected to work most of the time.
     tldr; change these only if you know what you're doing since they have been set to defaults
@@ -191,7 +234,7 @@ def main():
     clustering analysis. Use 'view' to see the metadata of an analysis directory."""
     
     # Establish main parser
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(formatter_class=ParagraphHelpFormatter)
     
     # Set arguments shared by subparsers
     p.add_argument("--help-long", dest="help-long",
@@ -206,7 +249,7 @@ def main():
                    version="BINge.py {version}".format(version=__version__))
     
     # Establish subparsers
-    subParentParser = argparse.ArgumentParser(description=mainDescription)
+    subParentParser = argparse.ArgumentParser(description=mainDescription, formatter_class=ParagraphHelpFormatter)
     subParentParser.add_argument("-v", "--version",
                                  action="version",
                                  version="BINge.py {version}".format(version=__version__))
@@ -218,6 +261,7 @@ def main():
                                     aliases=["init"],
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Initialise a working directory for the BINge pipeline",
                                     description=initLong if showLongArgs else initShort)
     iparser.set_defaults(func=imain)
@@ -225,6 +269,7 @@ def main():
     cparser = subparsers.add_parser("cluster",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Run BINge clustering analysis",
                                     description=clusterLong if showLongArgs else clusterShort)
     cparser.set_defaults(func=cmain)
@@ -232,6 +277,7 @@ def main():
     vparser = subparsers.add_parser("view",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="View the metadata of an analysis directory",
                                     description=viewDescription)
     vparser.set_defaults(func=vmain)
@@ -480,7 +526,7 @@ def cmain(args, locations):
     # Either load a pickle generated by previous BINge run ...
     if os.path.isfile(pickleFile):
         with open(pickleFile, "rb") as pickleIn:
-            clusterDict, chimeras, joinCutoff = pickle.load(pickleIn)
+            clusterDict, chimeras, joinCutoff, placedGenomes = pickle.load(pickleIn)
         if args.debug:
             print("# An existing pickle file will be loaded to resume program operation.")
     
@@ -508,6 +554,7 @@ def cmain(args, locations):
         placementsList, identitiesPerFile = get_placements(targetGenomes, gmapFiles, locations.genomesDir,
                                                            isMicrobial, args.threads)
         joinCutoff = PlacementProcess.get_join_cutoff(identitiesPerFile)
+        placedGenomes = get_placed_genomes(placementsList)
         if args.debug:
             for targetGenome, placements in zip(targetGenomes, placementsList):
                 print(f"# '{targetGenome.prefix}' contains {len(placements)} sequence placements")
@@ -520,7 +567,7 @@ def cmain(args, locations):
         
         # Write pickle file for potential resuming of program
         with open(pickleFile, "wb") as pickleOut:
-            pickle.dump([clusterDict, chimeras, joinCutoff], pickleOut)
+            pickle.dump([clusterDict, chimeras, joinCutoff, placedGenomes], pickleOut)
     
     # Find sequences that weren't binned
     transcriptRecords = FastaCollection(args.sequenceFiles)
@@ -553,18 +600,39 @@ def cmain(args, locations):
             numJoined += len(seqKeys)
         print(f"# {numJoined} of {len(unbinnedIDs)} unbinned sequences joined a binned cluster " +
               f"(using a minimum identity of {joinCutoff:.1f}% as learned from your data)")
-        unbinnedClusterDict = dict(enumerate(unbinnedClusterDict.values())) # keep numbering consecutive
+    
+    # Combine these results, with binned clusters having the lowest numbers
+    "Sort unbinned clusters since MMseqs2 doesn't always produce its results in the same order"
+    clusters = list(clusterDict.values())
+    numBinned = len(clusters)
+    clusters.extend(map(set, sorted( sorted(seqKeys) for seqKeys in unbinnedClusterDict.values() )))
+    clusters = dict(enumerate(clusters))
+    
+    # Join clusters that contain orthologs which couldn't be placed on the same genome
+    proteinRecords = FastaCollection(locations.get_sequenceFiles(targetGenomes, annotatedGenomes, transcriptomes, "aa"))
+    clusterGenomes = get_cluster_genomes(clusters, placedGenomes)
+    orthologs = find_orthologous_clusters(clusters, clusterGenomes, proteinRecords, args.mmseqsDir, args.threads,
+                                          locations.tmpDir, locations.analysisDir)
+    joinedClusters = join_orthologous_clusters(clusterGenomes, orthologs)
+    for removeNum, keepNum in joinedClusters.items():
+        clusters[keepNum].update(clusters.pop(removeNum))
+    print(f"# {len(joinedClusters)} clusters were joined to another which contains their orthologs")
     
     # Store results in a BINge_Results object
     bingeResults = BINge_Results()
-    bingeResults.binned = clusterDict
-    bingeResults.unbinned = bingeResults.update_unbinned_ids(unbinnedClusterDict)
+    bingeResults.binned = dict(enumerate( clusters[x] for x in sorted(clusters) if x < numBinned ))
+    bingeResults.unbinned = bingeResults.update_unbinned_ids(
+        dict(enumerate( clusters[x] for x in sorted(clusters) if x >= numBinned )))
     
     # Write output of clustering to file
     write_chimeras(chimeraFile, chimeras)
-    print(f"# {len(chimeras)} sequences appear to be chimeras; these were not clustered, and are listed in '{chimeraFile}'")
     bingeResults.write(clusterFile, clusterTypes="all")
     touch_ok(clusterFile)
+    
+    # Summarise results
+    print(f"\n## Clustering results: '{clusterFile}'")
+    print_summary(bingeResults, chimeras, [*targetGenomes, *annotatedGenomes], isMicrobial)
+    print(f"# Chimeras are listed in '{chimeraFile}'\n")
     
     print("Clustering complete!")
 
@@ -655,18 +723,9 @@ def vmain(args, locations):
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
-        seqsBinned = sum([len(seqIDs) for seqIDs in bingeResults.binned.values()])
-        seqsUnbinned = sum([len(seqIDs) for seqIDs in bingeResults.unbinned.values()])
-        
         print(f"# Raw cluster file: {clusterFile}")
-        print(f"# Number of binned clusters: {len(bingeResults.binned)}")
-        print(f"# Number of sequences in binned clusters: {seqsBinned}")
-        print(f"# Number of unbinned clusters: {len(bingeResults.unbinned)}")
-        print(f"# Number of sequences in unbinned clusters: {seqsUnbinned}")
-        
         chimeraFile = os.path.join(locations.analysisDir, locations.chimeraFile)
-        if os.path.exists(chimeraFile):
-            print(f"# Number of chimeras left out of clusters: {len(parse_chimeras(chimeraFile))}")
+        print_summary(bingeResults, parse_chimeras(chimeraFile), [*targetGenomes, *annotatedGenomes], isMicrobial)
     else:
         print("No raw clustering result available")
     print()
@@ -691,4 +750,4 @@ def vmain(args, locations):
     print("Viewing complete!")
 
 if __name__ == "__main__":
-    main()
+    run_main(main)

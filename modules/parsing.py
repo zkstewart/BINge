@@ -31,6 +31,22 @@ def read_gz_file(filename):
         with open(filename, "r", encoding=get_codec(filename)) as f:
             yield f
 
+@contextmanager
+def open_text_file(fileName):
+    '''
+    Opens a file for reading, detecting gzip compression by the file's contents since
+    downloaded annotations are sometimes gzipped without having a .gz suffix.
+    '''
+    with open(fileName, "rb") as fileIn:
+        isGzip = fileIn.read(2) == b"\x1f\x8b"
+    
+    if isGzip:
+        with gzip.open(fileName, "rt") as fileIn:
+            yield fileIn
+    else:
+        with read_gz_file(fileName) as fileIn:
+            yield fileIn
+
 class BLAST_Results:
     '''
     The BLAST_Results Class provides parsing capability for outfmt6 files.
@@ -360,11 +376,11 @@ class BINge_Results:
             # Write content lines
             if (clusterTypes == "all" or clusterTypes == "binned") and hasattr(self, "binned"):
                 for clusterNum, seqValues in self.binned.items():
-                    for prefix, seqID in seqValues:
+                    for prefix, seqID in sorted(seqValues): # sort for consistent results
                         fileOut.write(f"{clusterNum}\t{seqID}\tbinned\t{prefix}\n")
             if (clusterTypes == "all" or clusterTypes == "unbinned") and hasattr(self, "unbinned"):
                 for clusterNum, seqValues in self.unbinned.items():
-                    for prefix, seqID in seqValues:
+                    for prefix, seqID in sorted(seqValues):
                         fileOut.write(f"{clusterNum}\t{seqID}\tunbinned\t{prefix}\n")
     
     def __iter__(self):

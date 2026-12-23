@@ -12,9 +12,10 @@ from scipy.sparse import csr_matrix, triu
 from scipy.sparse.csgraph import connected_components
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utilities.evaluate_clustering import add_shared_arguments, open_text_file, \
-    parse_clusters, parse_gff3_gene_clusters, print_scores, score_clusters, \
-    validate_args, warn_if_uninformative, write_scores
+from modules.gff3 import parse_gff3_gene_clusters
+from modules.parsing import open_text_file
+from utilities.evaluate_clustering import add_shared_arguments, parse_clusters, \
+    print_scores, score_clusters, validate_args, warn_if_uninformative, write_scores
 
 "Used to give each stretch of sequence a (practically) unique number"
 HASH_BASE = np.uint64(0x9E3779B97F4A7C15)

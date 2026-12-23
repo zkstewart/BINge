@@ -1,4 +1,6 @@
-import os, platform, subprocess
+import platform, re, subprocess
+
+MEMORY_REGEX = re.compile(r"(insufficient|out of|not enough|allocate) memory|bad_alloc|std::length_error", re.IGNORECASE)
 
 class ExternalProgramError(Exception):
     pass
@@ -32,5 +34,8 @@ def run_program(cmd, description, stdin=None, stdout=None, windowsShell=False):
     if result.returncode != 0:
         # Some programs (e.g., MMseqs2) write the useful part of their error messages to stdout
         messages = [ x.decode("utf-8", errors="replace").strip() for x in [result.stdout, result.stderr] if x ]
+        if result.returncode in [-9, 137] or MEMORY_REGEX.search("\n".join(messages)):
+            messages.append("This probably occurred because your computer ran out of memory. Try closing other programs, " +
+                            "using fewer --threads, or using a computer with more memory.")
         raise ExternalProgramError(f"{description} failed with exit code {result.returncode}\n" +
                                    f"Command: {' '.join(cmd)}\n" + "\n".join(messages))
