@@ -383,6 +383,29 @@ class BINge_Results:
             sum([ len(values) for values in self.binned.values() ]) + sum([ len(values) for values in self.unbinned.values() ])
         )
 
+def write_chimeras(chimeraFile, chimeras):
+    '''
+    Parameters:
+        chimeraFile -- a string indicating the location to write the output file.
+        chimeras -- a set of sequence keys i.e., (prefix, seqID) tuples.
+    '''
+    with open(chimeraFile, "w") as fileOut:
+        fileOut.write("sequence_id\tsequence_file\n")
+        for prefix, seqID in sorted(chimeras):
+            fileOut.write(f"{seqID}\t{prefix}\n")
+
+def parse_chimeras(chimeraFile):
+    '''
+    Parameters:
+        chimeraFile -- a string indicating the location of a file produced by write_chimeras().
+    Returns:
+        chimeras -- a set of sequence keys i.e., (prefix, seqID) tuples.
+    '''
+    with open(chimeraFile, "r") as fileIn:
+        if fileIn.readline().rstrip("\r\n").split("\t") != ["sequence_id", "sequence_file"]:
+            raise ValueError(f"'{chimeraFile}' does not appear to be a file listing chimeras")
+        return set( tuple(reversed(line.rstrip("\r\n").split("\t"))) for line in fileIn if line.strip() != "" )
+
 def parse_equivalence_classes(equivalenceClassFiles, sampleNames):
     '''
     Parses in one or more equivalence class files from Salmon, producing

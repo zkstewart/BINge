@@ -1,12 +1,8 @@
 import os
-from pathlib import Path
 
 class Locations:
     def __init__(self, workingDirectory):
         self.workingDirectory = workingDirectory
-        
-        # Set defaults
-        self.runName = "most_recent"
     
     @property
     def workingDirectory(self):
@@ -96,6 +92,10 @@ class Locations:
         return "BINge_clustering_result.tsv"
     
     @property
+    def chimeraFile(self):
+        return "BINge_chimeras.tsv"
+    
+    @property
     def filteredClusterFile(self):
         return "BINge_clustering_result.filtered.tsv"
     
@@ -122,6 +122,11 @@ class Locations:
     @property
     def tx2geneFile(self):
         return "tx2gene.tsv"
+    
+    @property
+    def salmonChimeraFile(self):
+        "Starts with 'concatenated' so that it's not mistaken for a sample's directory"
+        return "concatenated.chimeras.tsv"
     
     @property
     def salmonQCFile(self):
@@ -189,43 +194,6 @@ class Locations:
             salmonFiles.append(salmonFile)
         
         return salmonFiles
-    
-    @property
-    def runName(self):
-        return self._runName
-    
-    @runName.setter
-    def runName(self, value):
-        assert isinstance(value, str)
-        
-        if value != "most_recent":
-            if value.startswith("run_"):
-                value = value
-            else:
-                value = f"run_{value}"
-        else:
-            value = value
-        
-        self._runName = value
-    
-    def resolve_runName(self, value):
-        value = os.path.abspath(value)
-        if not os.path.isdir(value):
-            raise FileNotFoundError(f"Unable to locate '{value}'")
-        
-        runDir = os.path.join(value, self.runName)
-        if not os.path.isdir(runDir):
-            raise FileNotFoundError(f"Unable to locate '{self.runName}' within '{value}'")
-        
-        if self.runName != "most_recent":
-            return runDir
-        else:
-            resolvedDir = str(Path(runDir).resolve()) # go from 'most_recent' to 'run_XX'
-            if not os.path.isdir(resolvedDir):
-                raise FileNotFoundError(f"Unable to locate '{os.path.basename(resolvedDir)}' within '{value}'")
-            
-            print(f"# Run folder identified as: 'most_recent' -> '{resolvedDir}'")
-            return resolvedDir
     
     # Methods
     def get_gff3Files(self, targetGenomes, annotatedGenomes):

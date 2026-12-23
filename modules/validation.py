@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from locations import Locations
-from parsing import read_gz_file
+from parsing import read_gz_file, parse_chimeras
 
 class DirectoryNotFoundError(Exception):
     pass
@@ -156,9 +156,9 @@ def validate_cluster_args(args):
     if args.identity != None:
         print("WARNING: --identity is deprecated and will be ignored; BINge now learns how similar " +
               "sequences should be from your data.")
-    if not 0.0 < args.clusterVoteThreshold <= 1.0:
-        raise ValueError("--clusterVoteThreshold should be given a value greater than zero, and equal to " + 
-                         "or less than 1")
+    if args.clusterVoteThreshold != None:
+        print("WARNING: --clusterVoteThreshold is deprecated and will be ignored; BINge now clusters " +
+              "sequences if they overlap by more than half on average.")
     
     # Validate MMseqs2 parameters
     ## Validate MMseqs2 location
@@ -191,10 +191,6 @@ def validate_cluster_args(args):
 def validate_view_args(args):
     # Validate working directory
     locations = Locations(args.workingDirectory)
-    
-    # Validate that viewed directory exists
-    locations.runName = args.analysisFolder
-    args.runDir = locations.resolve_runName(locations.analysisDir) # performs validation implicitly
     
     return locations
 
@@ -238,10 +234,16 @@ def validate_salmon_args(args):
         raise FileNotFoundError(f"Unable to locate '{locations.sequencesDir}'; " +
                                 "have you run the initialisation step yet?")
     
+    # Locate the chimeras found by 'cluster'
+    _locate_cluster_file(locations)
+    args.chimeraFile = os.path.join(locations.analysisDir, locations.chimeraFile)
+    if not os.path.isfile(args.chimeraFile):
+        raise FileNotFoundError(f"Unable to locate '{args.chimeraFile}'; you should run 'cluster' again.")
+    
     # Validate that reads directory exists
     for rDir in args.readsDir:
         if not os.path.isdir(rDir):
-            raise FileNotFoundError(f"Unable to locate the -r reads directory '{args.rDir}'")
+            raise FileNotFoundError(f"Unable to locate the -r reads directory '{rDir}'")
     
     # Validate that salmon executable is locateable
     if args.salmonExe == None:
@@ -264,17 +266,8 @@ def validate_filter_args(args):
     # Validate working directory
     locations = Locations(args.workingDirectory)
     
-    # Derive the analysis directory name (without following symlink yet)
-    locations.runName = args.analysisFolder
-    
-    # Validate that analysis directory exists
-    args.runDir = locations.resolve_runName(locations.analysisDir)
-    
-    # Validate that the cluster file exists
-    args.bingeFile = os.path.join(args.runDir, locations.clusterFile)
-    if not (os.path.isfile(args.bingeFile) and os.path.exists(args.bingeFile + ".ok")):
-        raise FileNotFoundError(f"Unable to locate '{locations.clusterFile}' and/or " + 
-                                f"'{locations.clusterFile}.ok' within '{args.runDir}'")
+    # Locate the cluster file
+    args.bingeFile = _locate_cluster_file(locations)
     
     # Validate cluster file format
     isBinge = validate_cluster_file(args.bingeFile)
@@ -294,6 +287,7 @@ def validate_filter_args(args):
     if args.useSalmon:
         print("# --useSalmon was specified; will attempt to use salmon quant files for filtering...")
         args.salmonFiles = locations.salmonFiles
+        _warn_if_salmon_outdated(locations)
     
     # Validate numeric parameters
     if args.evalue < 0:
@@ -309,11 +303,8 @@ def validate_representatives_args(args):
     # Validate working directory
     locations = Locations(args.workingDirectory)
     
-    # Derive the analysis directory name (without following symlink yet)
-    locations.runName = args.analysisFolder
-    
     # Locate the cluster file we'll preferentially use
-    args.bingeFile = _locate_raw_or_filtered_results(args, locations)
+    args.bingeFile = _locate_raw_or_filtered_results(locations)
     
     # Validate cluster file format
     isBinge = validate_cluster_file(args.bingeFile)
@@ -337,6 +328,7 @@ def validate_representatives_args(args):
     if args.useSalmon:
         print("# --useSalmon was specified; will attempt to use salmon quant files for representative picking...")
         args.salmonFiles = locations.salmonFiles
+        _warn_if_salmon_outdated(locations)
     
     return locations
 
@@ -344,11 +336,8 @@ def validate_dge_args(args):
     # Validate working directory
     locations = Locations(args.workingDirectory)
     
-    # Derive the analysis directory name (without following symlink yet)
-    locations.runName = args.analysisFolder
-    
     # Locate the cluster file we'll preferentially use
-    args.bingeFile = _locate_raw_or_filtered_results(args, locations)
+    args.bingeFile = _locate_raw_or_filtered_results(locations)
     
     # Validate cluster file format
     isBinge = validate_cluster_file(args.bingeFile)
@@ -358,6 +347,7 @@ def validate_dge_args(args):
     
     # Validate salmon files
     args.salmonFiles = locations.salmonFiles
+    _warn_if_salmon_outdated(locations)
     
     return locations
 
@@ -365,11 +355,8 @@ def validate_annotate_args(args):
     # Validate working directory
     locations = Locations(args.workingDirectory)
     
-    # Derive the analysis directory name (without following symlink yet)
-    locations.runName = args.analysisFolder
-    
     # Locate the cluster file we'll preferentially use
-    args.bingeFile = _locate_raw_or_filtered_results(args, locations)
+    args.bingeFile = _locate_raw_or_filtered_results(locations)
     
     # Validate cluster file format
     isBinge = validate_cluster_file(args.bingeFile)
@@ -415,34 +402,58 @@ def validate_annotate_args(args):
     
     return locations
 
-def _locate_raw_or_filtered_results(args, locations):
-    rawRunDir = os.path.join(locations.analysisDir, locations.runName)
-    filterRunDir = os.path.join(locations.filterDir, locations.runName)
+def _warn_if_salmon_outdated(locations):
+    '''
+    Reads should not be assigned to sequences that were left out of clusters for being chimeras,
+    since they'd be missing from the genes that they really belong to. Hence, warn the user if
+    salmon was run with different chimeras to those in the clustering results.
+    '''
+    clusterChimeras = os.path.join(locations.analysisDir, locations.chimeraFile)
+    salmonChimeras = os.path.join(locations.salmonDir, locations.salmonChimeraFile)
     
-    if os.path.isdir(filterRunDir):
-        print(f"Detected '{locations.runName}' within the 'filter' directory; will attempt to use this.")
-        
-        # Update the folder location (following symlink if necessary)
-        filterRunDir = locations.resolve_runName(locations.filterDir)
-        
-        # Validate that the cluster file exists
-        clusterFile = os.path.join(filterRunDir, locations.filteredClusterFile)
-        if not (os.path.isfile(clusterFile) and os.path.exists(clusterFile + ".ok")):
-            raise FileNotFoundError(f"Unable to locate '{locations.filteredClusterFile}' and " +
-                                    f"'{locations.filteredClusterFile}.ok' within '{filterRunDir}'")
-    else:
-        print("No filtered results found; will try to use raw results instead.")
-        print(f"Detected '{locations.runName}' within the 'analysis' directory; will attempt to use this.")
-        
-        # Update the folder location (following symlink if necessary)
-        rawRunDir = locations.resolve_runName(locations.analysisDir)
-        
-        # Validate that the cluster file exists
-        clusterFile = os.path.join(rawRunDir, locations.clusterFile)
-        if not (os.path.isfile(clusterFile) and os.path.exists(clusterFile + ".ok")):
-            raise FileNotFoundError(f"Unable to locate '{locations.clusterFile}' and " +
-                                    f"'{locations.clusterFile}.ok' within '{rawRunDir}'")
+    expected = parse_chimeras(clusterChimeras) if os.path.isfile(clusterChimeras) else set()
+    observed = parse_chimeras(salmonChimeras) if os.path.isfile(salmonChimeras) else set()
+    if expected != observed:
+        print("WARNING: salmon was not run with the same chimeras left out as in your clustering results, so read " +
+              f"counts may be inaccurate for some clusters. To fix this, move or delete '{locations.salmonDir}' then " +
+              "run 'salmon' again.")
+
+def raise_if_outdated(fileName, sourceFile):
+    '''
+    Raises an error if a file was completed before the file it should have been made from. This
+    occurs if 'cluster' or 'filter' are run again without redoing the steps which follow.
+    
+    Parameters:
+        fileName -- a string indicating the location of a file, which might not exist.
+        sourceFile -- a string indicating the location of the file that it should be made from.
+    '''
+    if os.path.exists(fileName + ".ok") and os.path.getmtime(fileName + ".ok") < os.path.getmtime(sourceFile + ".ok"):
+        raise FileExistsError(f"'{fileName}' is older than '{sourceFile}', and so it is likely to have been made from " +
+                              f"previous results. Move or delete '{os.path.dirname(fileName)}', then redo the step " +
+                              "which created it (if needed) before trying again.")
+
+def _locate_cluster_file(locations):
+    clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
+    if not (os.path.isfile(clusterFile) and os.path.exists(clusterFile + ".ok")):
+        raise FileNotFoundError(f"Unable to locate '{clusterFile}' and/or '{clusterFile}.ok'; you must successfully run " +
+                                "BINge 'cluster' first. If you have results from an older version of BINge then you " +
+                                "will need to run 'cluster' again.")
     return clusterFile
+
+def _locate_raw_or_filtered_results(locations):
+    clusterFile = _locate_cluster_file(locations)
+    filteredFile = os.path.join(locations.filterDir, locations.filteredClusterFile)
+    
+    if os.path.isfile(filteredFile):
+        if not os.path.exists(filteredFile + ".ok"):
+            raise FileNotFoundError(f"Unable to locate '{filteredFile}.ok'; run 'filter' again, or delete " +
+                                    f"'{locations.filterDir}' to use unfiltered results")
+        raise_if_outdated(filteredFile, clusterFile)
+        print(f"# Using filtered results at '{filteredFile}'")
+        return filteredFile
+    else:
+        print(f"# No filtered results found; using raw results at '{clusterFile}'")
+        return clusterFile
 
 # File validations
 def validate_cluster_file(clusterFile):

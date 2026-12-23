@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
 
-import os, sys, gzip, pickle, random, shutil, subprocess, unittest
-import networkx as nx
+import os, sys, contextlib, gzip, io, pickle, random, shutil, subprocess, unittest
 from pathlib import Path
+from itertools import combinations
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from modules.bins import BinCollection, Bin, BinBundle
 from modules.gff3 import GmapGFF3, GFF3Graph, DuplicateFeatureError
 from modules.gff3tofasta import gff3_to_fasta
 from modules.external import run_program, ExternalProgramError
 from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
-from modules.bin_handling import GmapBinProcess, CollectionSeedProcess, \
-    find_overlapping_bins, add_bin_to_collection
-from modules.clustering import join_unbinned_clusters
+from modules.placement import PlacementProcess, GenomePlacements, get_placements
+from modules.overlaps import cluster_by_overlap
+from modules.clustering import search_binned_sequences, find_unbinned_chimeras, join_unbinned_clusters
 from modules.gmap_handling import GMAP
 from modules.gff3fasta import FASTA
 from modules.minimap2 import Minimap2
-from modules.parsing import BINge_Results, load_sequence_length_index
+from modules.parsing import BINge_Results, load_sequence_length_index, write_chimeras, parse_chimeras
 from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
 from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
-    check_for_duplicates, check_for_seqid_consistency, _set_aligner
-from BINge import get_parameters_hash
+    check_for_duplicates, check_for_seqid_consistency, raise_if_outdated, \
+    _locate_raw_or_filtered_results, _set_aligner, _warn_if_salmon_outdated
+from BINge_post import concatenate_sequences
 from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
+from utilities.evaluate_read_separability import find_shared_reads, group_genes, hash_reads
 from tests.evaluate_vertebrates_clustering import parse_orthologs
 
 # Specify data locations
@@ -37,116 +39,6 @@ workDir = os.path.join(dataDir, "tmp")
 PYTHON_EXE = "python" # leave as 'python' for release, but internal test development may need to change this
 
 ###
-
-# Define main program behaviour reimplementations
-"these reimplementations should be functionally equivalent, just easier to work with in a test suite"
-def _generate_bin_collections_via_seeder(gff3Files, threads):
-    # Start up threads
-    collectionList = []
-    for i in range(0, len(gff3Files), threads): # only process n (threads) collections at a time
-        processing = []
-        for x in range(threads): # begin processing n collections
-            if i+x < len(gff3Files): # parent loop may excess if n > the number of GMAP files
-                gff3File = gff3Files[i+x]
-
-                seedWorkerThread = CollectionSeedProcess(gff3File, False, f"genome{i+x+1}") # isMicrobial==False
-
-                processing.append(seedWorkerThread)
-                seedWorkerThread.start()
-        
-        # Wait on processes to end
-        for seedWorkerThread in processing:
-            binCollection = seedWorkerThread.get_result()
-            seedWorkerThread.join()
-            seedWorkerThread.check_errors()
-            collectionList.append(binCollection)
-    
-    return collectionList
-
-def generate_bin_collections(gff3Files, threads=1, isMicrobial=False):
-    '''
-    A re-implementation of the generate_bin_collections function that uses the
-    CollectionSeedProcess class to create the BinCollections in parallel.
-    
-    Parameters:
-        gff3Files -- a list of GFF3 files to be processed.
-        threads -- an integer indicating how many threads to run.
-        isMicrobial -- a boolean indicating whether the genomes are microbial or not which,
-                       in turn, determines whether we will parse mRNA features (False) or
-                       gene features (True).
-    Returns:
-        collectionList -- a list containing BinCollections in numerical order of the genome
-                          files.
-    '''
-    # Start up threads
-    collectionList = []
-    for i in range(0, len(gff3Files), threads): # only process n (threads) at a time
-        processing = []
-        for x in range(threads): # begin processing n collections
-            if i+x < len(gff3Files): # parent loop may excess if n > the number of GMAP files
-                gff3File = gff3Files[i+x]
-                
-                seedWorkerThread = CollectionSeedProcess(gff3File, isMicrobial, f"genome{i+x+1}") # returns empty BinCollection if no GFF3
-                seedWorkerThread.start()
-                processing.append(seedWorkerThread)
-        
-        # Wait on processes to end
-        for seedWorkerThread in processing:
-            binCollection = seedWorkerThread.get_result()
-            seedWorkerThread.join()
-            seedWorkerThread.check_errors()
-            
-            collectionList.append(binCollection)
-    
-    return collectionList
-
-def populate_bin_collections(collectionList, gmapFiles, threads=1):
-    '''
-    A re-implement with the same logic just minus some of the setup.
-    
-    Parameters:
-        collectionList -- a list of BinCollections to be populated.
-        gmapFiles -- a list of GMAP files to be processed.
-        threads -- an integer indicating how many threads to run.
-    Returns:
-        collectionList -- a list of BinCollections, each BinCollection containing
-                          Bins populated with GMAP alignments.
-    '''
-    # Establish lists for feeding data into threads
-    threadData = []
-    for i in range(len(collectionList)):
-        # Get all GMAP files associated with this genome
-        thisGmapFiles = [["transcriptome1", gmapFiles[i]]] # [queryPrefix, gmapFile] pairs
-        
-        # Get other data structures for this genome
-        thisBinCollection = collectionList[i]
-        
-        # Store for threading
-        threadData.append([thisGmapFiles, thisBinCollection])
-    
-    # Start up threads
-    collectionList = []
-    for i in range(0, len(threadData), threads): # only process n (threads) collections at a time
-        processing = []
-        for x in range(threads): # begin processing n collections
-            if i+x < len(threadData): # parent loop may excess if n > the number of GMAP files
-                thisGmapFiles, thisBinCollection = threadData[i+x]
-                indexFile = os.path.join(dataDir, "length_index.pkl")
-                
-                populateWorkerThread = GmapBinProcess(thisGmapFiles, thisBinCollection,
-                                                     indexFile)
-                
-                processing.append(populateWorkerThread)
-                populateWorkerThread.start()
-        
-        # Gather results
-        for populateWorkerThread in processing:
-            binCollection, _ = populateWorkerThread.get_result()
-            populateWorkerThread.join()
-            populateWorkerThread.check_errors()
-            collectionList.append(binCollection)
-    
-    return collectionList
 
 # Define utility functions to enable testing
 def run_subprocess(command):
@@ -325,7 +217,7 @@ class TestMain(unittest.TestCase):
         returncode, stdout, stderr = run_subprocess(cmd)
         
         # Cluster assert
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(clusterFile + ".ok"),
                         f"Expected '{clusterFile}' to have an .ok file")
@@ -353,7 +245,7 @@ class TestMain(unittest.TestCase):
         
         # Cluster act & assert
         returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "cluster", "-d", workDir])
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(clusterFile + ".ok"), f"Expected '{clusterFile}' to have an .ok file")
         
@@ -400,7 +292,7 @@ class TestMain(unittest.TestCase):
         returncode, stdout, stderr = run_subprocess(cmd)
         
         # Cluster assert
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(clusterFile + ".ok"),
                         f"Expected '{clusterFile}' to have an .ok file")
@@ -447,7 +339,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -497,7 +389,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -577,7 +469,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -625,7 +517,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -673,7 +565,7 @@ class TestMain(unittest.TestCase):
         returncode, stdout, stderr = run_subprocess(cmd)
         
         # Cluster assert
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
         self.assertTrue(os.path.isfile(clusterFile + ".ok"),
                         f"Expected '{clusterFile}' to have an .ok file")
@@ -716,7 +608,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -765,7 +657,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -811,7 +703,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -857,7 +749,7 @@ class TestMain(unittest.TestCase):
         ]
         returncode, stdout, stderr = run_subprocess(cmd)
         
-        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
         
@@ -902,6 +794,24 @@ class TestMain(unittest.TestCase):
         
         # Cluster assert
         self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
+        
+        for fileName in [locations.clusterFile, locations.clusterFile + ".ok", locations.chimeraFile, locations.parametersFile]:
+            self.assertTrue(os.path.isfile(os.path.join(locations.analysisDir, fileName)), f"Expected '{fileName}' to exist")
+        
+        # View act & assert
+        returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "view", "-d", workDir])
+        self.assertTrue(stderr == "", f"'view' has stderr output: {stderr}")
+        self.assertIn("# Number of chimeras left out of clusters: 0", stdout)
+        
+        # Cluster again act & assert
+        returncode, stdout, stderr = run_subprocess(cmd)
+        self.assertIn("will not overwrite existing results", stderr)
+        
+        shutil.rmtree(locations.analysisDir)
+        returncode, stdout, stderr = run_subprocess(cmd + ["--clusterVoteThreshold", "0.5", "--identity", "0.9"])
+        self.assertTrue(stderr == "", f"repeated 'cluster' has stderr output: {stderr}")
+        for parameter in ["clusterVoteThreshold", "identity"]: # from previous versions
+            self.assertIn(f"WARNING: --{parameter} is deprecated", stdout)
         
         # BLAST arrange
         queryFile = os.path.join(dataDir, "example_uniref90.fasta")
@@ -950,7 +860,7 @@ class TestMain(unittest.TestCase):
         self.assertTrue(numReads == 10.0, f"quant.sf should have 10.0 reads, not {numReads}")
         
         # Filter arrange
-        filterFile = os.path.join(locations.filterDir, locations.runName, locations.filteredClusterFile)
+        filterFile = os.path.join(locations.filterDir, locations.filteredClusterFile)
         
         # Filter act
         cmd = [
@@ -967,9 +877,9 @@ class TestMain(unittest.TestCase):
                         f"Expected '{filterFile}' to have an .ok file")
         
         # Representatives arrange
-        repMRNAFile = os.path.join(locations.representativesDir, locations.runName, locations.representativeMRNA)
-        repCDSFile = os.path.join(locations.representativesDir, locations.runName, locations.representativeCDS)
-        repAAFile = os.path.join(locations.representativesDir, locations.runName, locations.representativeAA)
+        repMRNAFile = os.path.join(locations.representativesDir, locations.representativeMRNA)
+        repCDSFile = os.path.join(locations.representativesDir, locations.representativeCDS)
+        repAAFile = os.path.join(locations.representativesDir, locations.representativeAA)
         
         # Representatives act
         cmd = [
@@ -989,9 +899,9 @@ class TestMain(unittest.TestCase):
                         f"Expected '{repAAFile}' to have an .ok file")
         
         # DGE arrange
-        rScriptFile = os.path.join(locations.dgeDir, locations.runName, locations.rScriptFile)
-        salmonQCFile = os.path.join(locations.dgeDir, locations.runName, locations.salmonQCFile)
-        sampleFile = os.path.join(locations.dgeDir, locations.runName, locations.salmonSampleFile)
+        rScriptFile = os.path.join(locations.dgeDir, locations.rScriptFile)
+        salmonQCFile = os.path.join(locations.dgeDir, locations.salmonQCFile)
+        sampleFile = os.path.join(locations.dgeDir, locations.salmonSampleFile)
         
         # DGE act
         cmd = [
@@ -1012,7 +922,7 @@ class TestMain(unittest.TestCase):
         # Annotate arrange
         idMappingFile = os.path.join(dataDir, "example_id_mapping.tab")
         goOboFile = os.path.join(dataDir, "example_go.obo")
-        annotFile = os.path.join(locations.annotateDir, locations.runName, locations.annotationFile)
+        annotFile = os.path.join(locations.annotateDir, locations.annotationFile)
         
         # Annotate act
         cmd = [
@@ -1084,22 +994,6 @@ class TestLocations(unittest.TestCase):
         # Assert
         self.assertEqual(len(aaFiles), 5, "Should be 5 .aa files after setup_working_directory()")
         self.assertEqual(expectedSeqPrefix, aaPrefixes, f"Should have seq prefixes of '{expectedSeqPrefix}'")
-    
-    def test_resolve_runName(self):
-        '''
-        This test doesn't fully test the resolution process, but it's had enough real-life testing
-        that this function should really just be a sanity check to make sure things didn't magically break.
-        '''
-        # Arrange
-        targetGenomes, annotatedGenomes, transcriptomes, locations = setup_working_directory()
-        runDir = os.path.join(locations.analysisDir, locations.runName)
-        os.makedirs(runDir, exist_ok=True)
-        
-        # Act
-        resolvedRunName = locations.resolve_runName(locations.analysisDir) # performs validation implicitly
-        
-        # Assert
-        self.assertEqual(runDir, resolvedRunName, f"Should be '{runDir}'")
 
 class TestTargetGenome(unittest.TestCase):
     def test_targetGenome_empty_gff3(self):
@@ -1485,72 +1379,6 @@ class TestSetup(unittest.TestCase):
         self.assertTrue(all(txomeSame), "JSON reconstitution of Transcriptomes should give identical values")
         self.assertEqual(isMicrobial, _isMicrobial, f"JSON reconstitution of isMicrobial should give {isMicrobial}")
 
-class TestBinCollection(unittest.TestCase):
-    def test_binCollection_init(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "gmap_normal.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        binCollection = binCollectionList[0]
-        
-        # Act
-        ## N/A
-        
-        # Assert
-        self.assertEqual(len(binCollection), 2, "Should be 2")
-    
-    def test_binCollection_find(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        binCollection = binCollectionList[0]
-        
-        # Act
-        binOverlap = binCollection.find("genome1", 1, 50)
-        binOverlap2 = binCollection.find("genome1", 1, 100)
-        
-        # Assert
-        self.assertEqual(len(binOverlap), 1, "Should be 1")
-        
-        self.assertEqual(binOverlap[0].start, 1, "Should be 1")
-        self.assertEqual(binOverlap[0].end, 50, "Should be 50")
-        self.assertEqual(binOverlap[0].contig, "genome1", "Should be genome1")
-        
-        self.assertEqual(len(binOverlap[0].ids), 1, "Should contain 1")
-        self.assertIn(("genome1", "genome1.1.mrna"), binOverlap[0].ids, "Should contain genome1.1.mrna")
-        
-        self.assertEqual(len(binOverlap2), 2, "Should be 2")
-    
-    def test_binCollection_delete(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList1 = generate_bin_collections(gff3Files)
-        binCollectionList2 = generate_bin_collections(gff3Files)
-        
-        binCollection1 = binCollectionList1[0]
-        binCollection2 = binCollectionList2[0]
-        
-        binOverlap1 = binCollection1.find("genome1", 1, 50)
-        binOverlap2 = binCollection2.find("genome1", 51, 100)
-        
-        # Act
-        beforeLength1 = len(binCollection1)
-        beforeLength2 = len(binCollection2)
-        
-        binCollection1.delete(binOverlap1[0])
-        binCollection2.delete(binOverlap2[0])
-        
-        afterLength1 = len(binCollection1)
-        afterLength2 = len(binCollection2)
-        
-        # Assert
-        self.assertEqual(beforeLength1, afterLength1 + 1, f"Should be {beforeLength1}")
-        self.assertEqual(beforeLength2, afterLength2 + 1, f"Should be {beforeLength1}")
-        
-        for bin in binCollection1:
-            self.assertNotEqual(bin.data.start, 1, f"Should not have start of 1")
-        for bin in binCollection2:
-            self.assertNotEqual(bin.data.start, 51, f"Should not have start of 51")
-
 class TestValidation(unittest.TestCase):
     def test_check_for_duplicates_1(self):
         'This check should NOT trigger an exception as IDs are only duplicated across (not within) files'
@@ -1666,78 +1494,6 @@ class TestValidation(unittest.TestCase):
         self.assertFalse(isGFF3, "Fasta file should not be considered a valid GFF3 format")
         self.assertEqual(reason, expectedReason, f"Format validation failure reason should be '{expectedReason}' not '{reason}'")
         
-class TestBin(unittest.TestCase):
-    def test_bin_add(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        
-        binCollection = binCollectionList[0]
-        binOverlap = binCollection.find("genome1", 1, 100)
-        bin1 = binOverlap[0]
-        bin2 = binOverlap[1]
-        
-        newBinCollection = BinCollection()
-        
-        # Act 1
-        newBinCollection.add(bin1)
-        
-        # Assert 1
-        self.assertEqual(len(newBinCollection), 1, "Should contain 1 bin")
-        
-        # Act 2
-        newBinCollection.add(bin2)
-        
-        # Assert 2
-        self.assertEqual(len(newBinCollection), 2, "Should contain 2 bins")
-    
-    def test_bin_selfmerge(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        
-        binCollection = binCollectionList[0]
-        binOverlap = binCollection.find("genome1", 1, 100)
-        bin1 = binOverlap[0]
-        bin2 = binOverlap[1]
-        
-        # Act
-        bin1.merge(bin1)
-        bin2.merge(bin2)
-        
-        # Assert
-        self.assertEqual(bin2.start, 51, "Should be 51")
-        self.assertEqual(bin2.end, 100, "Should be 100")
-        self.assertEqual(bin2.contig, "genome1", "Should be genome1")
-        
-        self.assertEqual(len(bin1.ids), 1, "Should contain 1 id")
-        self.assertEqual(len(bin2.ids), 1, "Should contain 1 id")
-        
-        self.assertIn(("genome1", "genome1.2.mrna"), bin2.ids, "Should contain genome1.2.mrna")
-    
-    def test_bin_merge(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        
-        binCollection = binCollectionList[0]
-        binOverlap = binCollection.find("genome1", 1, 100)
-        bin1 = binOverlap[0]
-        bin2 = binOverlap[1]
-        
-        # Act
-        bin1.merge(bin2)
-        
-        # Assert
-        self.assertEqual(bin1.start, 1, "Should be 1")
-        self.assertEqual(bin1.end, 100, "Should be 100")
-        self.assertEqual(bin1.contig, "genome1", "Should be genome1")
-        
-        self.assertEqual(len(bin1.ids), 2, "Should contain 2 ids")
-        
-        self.assertIn(("genome1", "genome1.1.mrna"), bin1.ids, "Should contain genome1.1.mrna")
-        self.assertIn(("genome1", "genome1.2.mrna"), bin1.ids, "Should contain genome1.2.mrna")
-
 class TestGff3ToFasta(unittest.TestCase):
     def test_ncrna_gff3_1(self):
         'No sequences should be created, and we consequently expect an error to occur within gff3_to_fasta()'
@@ -2059,268 +1815,6 @@ class TestMinimap2(unittest.TestCase):
         # Assert
         self.assertEqual(results, [Minimap2.parse_paf_line(paf), Minimap2.parse_paf_line(paf.replace("s=1", "s2"))])
 
-class TestNovelPopulate(unittest.TestCase):
-    def test_populate_reject_novel(self):
-        # Arrange
-        binCollectionList = [BinCollection()]
-        gmapFiles = [os.path.join(dataDir, "gmap_bad.gff3")]
-        
-        # Act
-        binCollectionList = populate_bin_collections(binCollectionList, gmapFiles,
-                                                     threads=1)
-        binCollection = binCollectionList[0]
-        
-        # Assert
-        self.assertEqual(len(binCollection), 0, "Should contain 0 bins")
-    
-    def test_populate_annotation_only(self):
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        gmapFiles = [os.path.join(dataDir, "gmap_bad.gff3")]
-        
-        # Act
-        binCollectionList = populate_bin_collections(binCollectionList, gmapFiles,
-                                                     threads=1)
-        binCollection = binCollectionList[0]
-        
-        binIDs = [ x for bin in binCollection.bins["genome1"] for x in bin.data.ids ]
-        
-        # Assert
-        self.assertEqual(len(binCollection), 9, "Should contain 9 bins")
-        self.assertTrue(not any([seqID.startswith("contig1") for prefix, seqID in binIDs]),
-                        "Should not contain any contig1 IDs")
-    
-    def test_populate_novel_only(self):
-        # Arrange
-        binCollectionList = [BinCollection()]
-        gmapFiles = [os.path.join(dataDir, "gmap_normal.gff3")]
-        
-        # Act
-        binCollectionList = populate_bin_collections(binCollectionList, gmapFiles,
-                                                     threads=1)
-        binCollection = binCollectionList[0]
-        
-        # Assert
-        self.assertEqual(len(binCollection), 2, "Should contain 2 bins")
-    
-    def test_populate_novel_merge(self):
-        "I think this test isn't really testing what it's meant to anymore"
-        # Arrange
-        gff3Files = [os.path.join(dataDir, "genome1.gff3")]
-        binCollectionList = generate_bin_collections(gff3Files)
-        gmapFiles = [os.path.join(dataDir, "gmap_normal.gff3")]
-        
-        # Act
-        binCollectionList = populate_bin_collections(binCollectionList, gmapFiles,
-                                                     threads=1)
-        binCollection = binCollectionList[0]
-        
-        # Assert
-        self.assertEqual(len(binCollection), 9, "Should contain 6 bins")
-        for bin in binCollection:
-            if bin.data.start == 1 or bin.data.start == 51:
-                self.assertEqual(len(bin.data.ids), 2, f"Should have 2 IDs in bin")
-
-class TestNetworkX(unittest.TestCase):
-    def test_connected_component_numbers(self):
-        # Arrange
-        binCollection = BinCollection()
-        bin1 = Bin("genome1", 1, 100)
-        bin1.ids = {"genome1.1"}
-        bin1.exons = {"genome1.1": [[1, 100]]}
-        
-        bin2 = Bin("genome1", 99, 200)
-        bin2.ids = {"genome1.2"}
-        bin2.exons = {"genome1.2": [[99, 100200]]}
-        
-        bin3 = Bin("genome1", 199, 300)
-        bin3.ids = {"genome1.3"}
-        bin3.exons = {"genome1.3": [[199, 300]]}
-        
-        binCollection.add(bin1)
-        binCollection.add(bin2)
-        binCollection.add(bin3)
-        
-        # Act
-        binDict = {}
-        for bin in binCollection:
-            binDict[hash(bin.data)] = bin.data
-        
-        binGraph = nx.Graph()
-        binGraph.add_nodes_from(binDict.keys())
-        
-        binHashes = list(binDict.keys())
-        for i in range(0, len(binHashes)-1):
-            for x in range(i, len(binHashes)):
-                binGraph.add_edge(binHashes[i], binHashes[x], weight=1)
-        
-        # Assert
-        for connectedBins in nx.connected_components(binGraph):
-            connectedBins = list(connectedBins)
-            self.assertEqual(len(connectedBins), 3, "Should have 3 connected components")
-
-class TestMultiProcessing(unittest.TestCase):
-    def test_multiprocessing_equality(self):
-        '''
-        This test should give the same result regardless of number of threads
-        '''
-        # Arrange
-        convergenceIters = 5
-        gmapFiles = [
-            os.path.join(dataDir, "gmap_cmj.gff3"),
-            os.path.join(dataDir, "gmap_cmj_cross.gff3"),
-            os.path.join(dataDir, "gmap_fh.gff3"),
-            os.path.join(dataDir, "gmap_fh_cross.gff3")
-        ]
-        binCollectionList = [ BinCollection() for _ in range(len(gmapFiles)) ]
-        
-        # Act 1
-        binCollectionList1 = [ BinCollection() for _ in range(len(gmapFiles)) ]
-        binCollectionList1 = populate_bin_collections(binCollectionList, gmapFiles,
-                                                                     threads=1)
-        origIDs1 = [ bin.data.ids for bc in binCollectionList1 for bin in bc ]
-        origStart1 = [ bin.data.start for bc in binCollectionList1 for bin in bc ]
-        origContigs1 = [ bin.data.contig for bc in binCollectionList1 for bin in bc ]
-        
-        # Act 2
-        binCollectionList2 = [ BinCollection() for _ in range(len(gmapFiles)) ]
-        binCollectionList2 = populate_bin_collections(binCollectionList, gmapFiles,
-                                                                     threads=4)
-        origIDs2 = [ bin.data.ids for bc in binCollectionList2 for bin in bc ]
-        origStart2 = [ bin.data.start for bc in binCollectionList2 for bin in bc ]
-        origContigs2 = [ bin.data.contig for bc in binCollectionList2 for bin in bc ]
-        
-        # Assert
-        self.assertEqual(origIDs1, origIDs2, "Thread number should have no effect")
-        self.assertEqual(origStart1, origStart2, "Thread number should have no effect")
-        self.assertEqual(origContigs1, origContigs2, "Thread number should have no effect")
-    
-    ## Turn off this test in case user has a single core machine; it will probably fail
-    # def test_multiprocessing_speed(self):
-    #         '''
-    #         This test should prove that multiprocessing has a speed benefit
-    #         '''
-    #         # Arrange
-    #         convergenceIters = 5
-    #         gmapFiles = [
-    #             os.path.join(dataDir, "gmap_cmj.gff3"),
-    #             os.path.join(dataDir, "gmap_cmj_cross.gff3"),
-    #             os.path.join(dataDir, "gmap_fh.gff3"),
-    #             os.path.join(dataDir, "gmap_fh_cross.gff3")
-    #         ]
-    #         binCollectionList = [ BinCollection() for _ in range(len(gmapFiles)) ]
-    #         numTests = 100
-            
-    #         # Act 1
-    #         act1Time = 0
-    #         for i in range(numTests):
-    #             timeStart = time.time()
-    #             binCollectionList1 = [ BinCollection() for _ in range(len(gmapFiles)) ]
-    #             binCollectionList1 = populate_bin_collections(binCollectionList, gmapFiles,
-    #                                                                         threads=1)
-    #             act1Time += time.time() - timeStart
-            
-    #         # Act 2
-    #         act2Time = 0
-    #         for i in range(numTests):
-    #             timeStart = time.time()
-    #             binCollectionList2 = [ BinCollection() for _ in range(len(gmapFiles)) ]
-    #             binCollectionList2 = populate_bin_collections(binCollectionList, gmapFiles,
-    #                                                                         threads=4)
-    #             act2Time += time.time() - timeStart
-            
-    #         # Assert
-    #         self.assertGreater(act1Time, act2Time, "time 2 should be less than time 1")
-
-class TestBinSeederThread(unittest.TestCase):
-    def test_binCollection_seeder(self):
-        # Arrange
-        threads=4
-        gff3Files = [os.path.join(dataDir, "gmap_normal.gff3")]
-        binCollectionList = _generate_bin_collections_via_seeder(gff3Files, threads)
-        binCollection = binCollectionList[0]
-        
-        # Act
-        ## N/A
-        
-        # Assert
-        self.assertEqual(len(binCollection), 2, "Should be 2")
-    
-    def test_seeder_has_exception(self):
-        # Arrange
-        gff3File = os.path.join(dataDir, "gmap_normal.notexist.gff3")
-        
-        # Act and Assert
-        try:
-            seedWorkerThread = CollectionSeedProcess(gff3File, False, "genome1")
-            seedWorkerThread.start()
-            seedWorkerThread.join()
-            seedWorkerThread.check_errors()
-            self.assertTrue(False, "Not having exception is a test fail")
-        except FileNotFoundError:
-            self.assertTrue(True, "Having FileNotFoundError is a test pass")
-    
-    def test_seeder_does_work(self):
-        # Arrange
-        gff3File = os.path.join(dataDir, "gmap_normal.gff3")
-        
-        # Act
-        seedWorkerThread = CollectionSeedProcess(gff3File, False, "genome1")
-        seedWorkerThread.start()
-        seedWorkerThread.join()
-        seedWorkerThread.check_errors()
-        result = seedWorkerThread.get_result(1)
-        
-        # Assert
-        self.assertEqual(len(result), 2, "Result should have 2 bins")
-
-class TestGmapBinProcess(unittest.TestCase):
-    def test_gmap_bin_process(self):
-        # Arrange
-        threads=4
-        gff3Files = [["transcriptome1", os.path.join(dataDir, "gmap_normal.gff3")]]
-        indexFile = os.path.join(dataDir, "length_index.pkl")
-        binCollection = BinCollection()
-
-        # Act
-        processor = GmapBinProcess(gff3Files, binCollection, indexFile)
-        #gmapFiles, binCollection, indexFileName = gff3Files, binCollection, indexFile
-        processor.start()
-        resultCollection, identitiesPerFile = processor.get_result()
-        processor.join()
-        processor.check_errors()
-        
-        # Assert
-        self.assertEqual(len(resultCollection), 2, "Should have two bins")
-        for bin in resultCollection:
-            for prefix, seqID in bin.data.ids:
-                self.assertEqual(prefix, "transcriptome1", "GMAP IDs should be keyed by their query prefix")
-
-    def test_gmap_bin_process_shared_ids(self):
-        'The same sequence ID aligned from two different files should be kept as two sequences'
-        # Arrange
-        gmapFile = os.path.join(dataDir, "gmap_normal.gff3")
-        gmapFiles = [["annotations1", gmapFile], ["transcriptome1", gmapFile]]
-        indexFile = os.path.join(dataDir, "length_index.pkl")
-        binCollection = BinCollection()
-
-        # Act
-        processor = GmapBinProcess(gmapFiles, binCollection, indexFile)
-        processor.start()
-        resultCollection, identitiesPerFile = processor.get_result()
-        processor.join()
-        processor.check_errors()
-
-        # Assert
-        self.assertEqual(len(resultCollection), 2, "Should have two bins")
-        for bin in resultCollection:
-            prefixes = set([ prefix for prefix, seqID in bin.data.ids ])
-            seqIDs = set([ seqID for prefix, seqID in bin.data.ids ])
-            self.assertEqual(len(bin.data.ids), 2, "Each bin should contain the same ID from both files")
-            self.assertEqual(prefixes, {"annotations1", "transcriptome1"}, "Each bin should have one ID from each file")
-            self.assertEqual(len(seqIDs), 1, "Both sequences should share the same sequence ID")
-
 class TestPlacementSelection(unittest.TestCase):
     LENGTHS = {"chr1": 100000}
     
@@ -2330,7 +1824,7 @@ class TestPlacementSelection(unittest.TestCase):
     
     def _select(self, *alignments):
         "Returns the start positions of the alignments that were selected"
-        return [ x["start"] for x in GmapBinProcess.select_placements(list(alignments), self.LENGTHS) ]
+        return [ x["start"] for x in PlacementProcess.select_placements(list(alignments), self.LENGTHS) ]
     
     def test_best_has_most_matching_sequence(self):
         "Slightly higher coverage should not beat much higher identity"
@@ -2363,9 +1857,9 @@ class TestPlacementSelection(unittest.TestCase):
         self.assertEqual(self._select(self._alignment(98500, coverage=90.0)), [98500])
     
     def test_identity_cutoff(self):
-        self.assertEqual(GmapBinProcess.get_identity_cutoff([]), 0)
-        self.assertEqual(GmapBinProcess.get_identity_cutoff([100.0] * 10), 98.5, "Should apply the minimum IQR")
-        self.assertEqual(GmapBinProcess.get_identity_cutoff([99.0, 95.0, 97.0, 98.0]), 91.0,
+        self.assertEqual(PlacementProcess.get_identity_cutoff([]), 0)
+        self.assertEqual(PlacementProcess.get_identity_cutoff([100.0] * 10), 98.5, "Should apply the minimum IQR")
+        self.assertEqual(PlacementProcess.get_identity_cutoff([99.0, 95.0, 97.0, 98.0]), 91.0,
                          "Should be Q1 - 3*IQR regardless of input order") # Q1 = 97, Q3 = 99
     
     def test_low_identity_outliers_are_not_binned(self):
@@ -2385,19 +1879,274 @@ class TestPlacementSelection(unittest.TestCase):
                               f"chr1\tx\texon\t{start}\t{start+999}\t.\t+\t.\tID=e{i};Name=seq{i}\n")
         
         # Act
-        binCollection, identitiesPerFile = GmapBinProcess().task([["transcriptome1", gmapFile]], BinCollection(), indexFile)
+        placements, identitiesPerFile = PlacementProcess().task("genome1", None, False, [["transcriptome1", gmapFile]], indexFile)
         
         # Assert
-        binned = { seqID for bin in binCollection for prefix, seqID in bin.data.ids }
-        self.assertEqual(binned, { f"seq{i}" for i in range(19) }, "Only seq19 should be left out")
+        self.assertEqual(placements.seqKeys, [ ("transcriptome1", f"seq{i}") for i in range(19) ], "Only seq19 should be left out")
         self.assertEqual(identitiesPerFile, [[99.0] * 19 + [90.0]], "Should report identities for every sequence")
     
     def test_join_cutoff(self):
         ownGenome, otherGenome = [100.0] * 100, [90.0, 92.0, 94.0, 96.0]
-        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, otherGenome, []]), 80.0,
+        self.assertEqual(PlacementProcess.get_join_cutoff([ownGenome, otherGenome, []]), 80.0,
                          "Should ignore sequences aligned to their own genome") # Q1 = 92, Q3 = 96
-        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, ownGenome]), 98.5, "Should be strict without other genomes")
-        self.assertEqual(GmapBinProcess.get_join_cutoff([]), 98.5)
+        self.assertEqual(PlacementProcess.get_join_cutoff([ownGenome, ownGenome]), 98.5, "Should be strict without other genomes")
+        self.assertEqual(PlacementProcess.get_join_cutoff([]), 98.5)
+
+    def test_get_placements(self):
+        "Sequences from a genome's annotation and from alignments should be placed together"
+        # Arrange
+        cleanup_working_directory()
+        os.makedirs(workDir, exist_ok=True)
+        lengthsFile = os.path.join(workDir, "genome1.lengths.pkl")
+        shutil.copy(os.path.join(dataDir, "length_index.pkl"), lengthsFile)
+        alignmentFiles = [ os.path.join(workDir, f"transcriptome1_to_genome{x}_gmap.gff3") for x in [1, 11] ]
+        shutil.copy(os.path.join(dataDir, "gmap_normal.gff3"), alignmentFiles[0])
+        shutil.copy(os.path.join(dataDir, "gmap_bad.gff3"), alignmentFiles[1]) # is for a different genome
+        seeded = SimpleNamespace(prefix="genome1", gff3=os.path.join(dataDir, "genome1.gff3"))
+        unseeded = SimpleNamespace(prefix="genome1", gff3=None)
+        
+        # Act & Assert
+        with self.assertRaises(FileNotFoundError):
+            get_placements([seeded], alignmentFiles, workDir, False, 1) # lacks .ok flag
+        open(lengthsFile + ".ok", "w").close()
+        
+        placementsList, identitiesPerFile = get_placements([unseeded], alignmentFiles, workDir, False, 1)
+        self.assertEqual({ prefix for prefix, seqID in placementsList[0].seqKeys }, {"transcriptome1"})
+        self.assertEqual(len(identitiesPerFile), 1, "Should not use alignments to genome11")
+        numAligned = len(placementsList[0])
+        
+        placementsList, _ = get_placements([seeded], alignmentFiles, workDir, False, 2)
+        self.assertEqual({ prefix for prefix, seqID in placementsList[0].seqKeys }, {"genome1", "transcriptome1"})
+        self.assertGreater(len(placementsList[0]), numAligned)
+        self.assertEqual(len(placementsList[0].exons[0]), 5)
+
+class TestOverlapClustering(unittest.TestCase):
+    GENE_A, GENE_B = [(100, 399), (500, 799)], [(1000, 1299), (1400, 1699)]
+    
+    def _cluster(self, *genomes):
+        """Each genome is a list of (name, exons) or (name, exons, strand) placements. Returns clusters and
+        chimeras by name only"""
+        placementsList = []
+        for genome in genomes:
+            placements = GenomePlacements()
+            for name, exons, *strand in genome:
+                placements.add(("annotations1", name), "chr1", *(strand or "+"), exons)
+            placements.finalise()
+            placementsList.append(placements)
+        clusterDict, chimeras = cluster_by_overlap(placementsList)
+        self.assertEqual(sorted(clusterDict), list(range(len(clusterDict))), "Clusters should be numbered from 0")
+        return sorted( sorted(seqID for _, seqID in x) for x in clusterDict.values() ), sorted( seqID for _, seqID in chimeras )
+    
+    def test_no_placements(self):
+        self.assertEqual(self._cluster(), ([], []))
+        self.assertEqual(self._cluster([], []), ([], []))
+        self.assertEqual(self._cluster([], [("a", self.GENE_A)]), ([["a"]], []))
+    
+    def test_majority(self):
+        "Sequences should cluster if more than half of the shorter one overlaps"
+        self.assertEqual(self._cluster([("a", [(1, 100)]), ("b", [(50, 149)])]), ([["a", "b"]], [])) # 51%
+        self.assertEqual(self._cluster([("a", [(1, 100)]), ("b", [(51, 150)])]), ([["a"], ["b"]], [])) # 50%
+        self.assertEqual(self._cluster([("a", [(1, 1000)]), ("short", [(10, 50)])]), ([["a", "short"]], []))
+    
+    def test_strand_and_contig(self):
+        self.assertEqual(self._cluster([("a", self.GENE_A, "+"), ("b", self.GENE_A, "-")]), ([["a"], ["b"]], []))
+        placements = GenomePlacements()
+        for contig in ["chr1", "chr2"]:
+            placements.add(("annotations1", contig), contig, "+", self.GENE_A)
+        placements.finalise()
+        self.assertEqual(len(cluster_by_overlap([placements])[0]), 2)
+    
+    def test_shared_ids(self):
+        "Identical IDs from different files are different sequences"
+        placements = GenomePlacements()
+        for prefix, seqID, exons in [("annotations1", "gene1", self.GENE_A), ("annotations2", "gene1", self.GENE_A),
+                                     ("annotations1", "gene2", self.GENE_B)]:
+            placements.add((prefix, seqID), "chr1", "+", exons)
+        placements.finalise()
+        clusterDict, _ = cluster_by_overlap([placements])
+        self.assertEqual(sorted(map(sorted, clusterDict.values())),
+                         [[("annotations1", "gene1"), ("annotations2", "gene1")], [("annotations1", "gene2")]])
+    
+    def test_average_prevents_chaining(self):
+        "A series of sequences which each overlap the next should not all be joined"
+        genome = [ (f"s{i}", [(1 + i * 40, 100 + i * 40)]) for i in range(6) ]
+        clusters, chimeras = self._cluster(genome)
+        self.assertGreater(len(clusters), 1)
+        self.assertEqual(sorted(sum(clusters, [])), [ f"s{i}" for i in range(6) ], "No sequences should be lost")
+        self.assertEqual(chimeras, [])
+    
+    def test_only_shared_genomes_are_compared(self):
+        "Not being placed on a genome shouldn't count against sequences which match where they are both placed"
+        genome1 = [("human", self.GENE_A), ("mouse", self.GENE_A)]
+        genome2 = [("mouse", self.GENE_A), ("rat", self.GENE_A)]
+        self.assertEqual(self._cluster(genome1, genome2), ([["human", "mouse", "rat"]], []))
+        
+        "But, sequences which disagree on a second genome should not be joined"
+        genome1 = [("a", self.GENE_A), ("b", self.GENE_A)]
+        genome2 = [("a", self.GENE_A), ("b", self.GENE_B)]
+        self.assertEqual(self._cluster(genome1, genome2), ([["a"], ["b"]], []))
+    
+    def test_chimeras_are_removed(self):
+        "Chimeras should not be clustered, and should not cause the genes they contain to be joined or lost"
+        fused = self.GENE_A + self.GENE_B
+        for numA, numB in [(1, 1), (3, 1), (3, 4)]:
+            genome = [ (f"a{i}", self.GENE_A) for i in range(numA) ] + [ (f"b{i}", self.GENE_B) for i in range(numB) ]
+            expected = [[ f"a{i}" for i in range(numA) ], [ f"b{i}" for i in range(numB) ]]
+            self.assertEqual(self._cluster(genome), (expected, []))
+            self.assertEqual(self._cluster(genome + [("fused", fused)]), (expected, ["fused"]))
+            self.assertEqual(self._cluster([("fused", fused)] + genome), (expected, ["fused"]), "Order should not matter")
+    
+    def test_not_chimeras(self):
+        fused = self.GENE_A + self.GENE_B
+        self.assertEqual(self._cluster([("long", fused), ("a", self.GENE_A)]), ([["a", "long"]], []), "There is no evidence of a second gene")
+        
+        "A gene with two copies is not a chimera"
+        copies = [("both", self.GENE_A), ("both", self.GENE_B), ("a1", self.GENE_A), ("a2", self.GENE_A),
+                  ("b1", self.GENE_B), ("b2", self.GENE_B)]
+        self.assertEqual(self._cluster(copies)[1], [])
+        
+        "Two clusters which overlap each other are likely to be isoforms of a gene"
+        isoforms = [("full", [(1, 1000)])] + [ (f"x{i}", [(1, 600)]) for i in range(3) ] + [ (f"y{i}", [(401, 1000)]) for i in range(3) ]
+        self.assertEqual(self._cluster(isoforms)[1], [])
+    
+    def test_order_and_blocks(self):
+        "Results should be the same regardless of input order, and of how many sequences are handled at once"
+        # Arrange
+        random.seed(5)
+        genomes = []
+        for g in range(3):
+            genome = []
+            for i in range(300):
+                start = random.randint(1, 20000)
+                genome.append((f"s{random.randint(0, 250)}", [ (start + x, start + x + random.randint(30, 300)) for x in [0, 400] ], random.choice("+-")))
+            genomes.append(genome)
+        expected = self._cluster(*genomes)
+        self.assertTrue(any( len(x) > 2 for x in expected[0] ), "Test should involve complicated clusters")
+        
+        # Act & Assert
+        self.assertEqual(self._cluster(*[ random.sample(x, len(x)) for x in genomes ]), expected)
+        with patch("modules.overlaps.BLOCK_SIZE", 10):
+            self.assertEqual(self._cluster(*genomes), expected)
+    
+    def test_matches_simple_implementation(self):
+        "Average linkage should be the same as if calculated from scratch each time"
+        random.seed(9)
+        for _ in range(30):
+            # Arrange
+            seqs = { f"s{i}": sorted(random.sample(range(60), random.randint(5, 40))) for i in range(12) }
+            genome = [ (name, [ (x + 1, x + 1) for x in positions ]) for name, positions in seqs.items() ]
+            overlap = lambda a, b: len(set(seqs[a]) & set(seqs[b])) / min(len(seqs[a]), len(seqs[b]))
+            groups = [ [x] for x in sorted(seqs) ]
+            while len(groups) > 1:
+                pairs = [ (sum( overlap(a, b) for a in x for b in y ) / (len(x) * len(y)), x, y) for x, y in combinations(groups, 2) ]
+                best = max(pairs, key = lambda x: x[0])
+                if best[0] <= 0.5 + 1e-9 or sum( abs(best[0] - x[0]) < 1e-9 for x in pairs ) > 1:
+                    break # finished, or there's a tie
+                groups = [ x for x in groups if x not in best[1:] ] + [best[1] + best[2]]
+            if best[0] > 0.5 + 1e-9:
+                continue # can't be compared where there's a tie
+            
+            # Act & Assert
+            clusters, chimeras = self._cluster(genome)
+            self.assertEqual(clusters, sorted( sorted( x for x in group if x not in chimeras ) for group in groups if not set(group) <= set(chimeras) ))
+
+class TestChimeraFiles(unittest.TestCase):
+    CHIMERAS = {("annotations1", "seq2"), ("transcriptome1", "seq1")}
+    
+    def test_roundtrip(self):
+        cleanup_working_directory()
+        for chimeras in [self.CHIMERAS, set()]:
+            tmpFile = os.path.join(workDir, "chimeras.tsv")
+            write_chimeras(tmpFile, chimeras)
+            self.assertEqual(parse_chimeras(tmpFile), chimeras)
+        with self.assertRaises(ValueError):
+            parse_chimeras(os.path.join(dataDir, "genome1.gff3"))
+    
+    def test_concatenate_without_chimeras(self):
+        "Chimeras should be left out based on both their ID and the file they are from"
+        # Arrange
+        cleanup_working_directory()
+        fastaFiles = [ os.path.join(workDir, f"{prefix}.cds") for prefix in ["annotations1", "transcriptome1"] ]
+        for fastaFile in fastaFiles:
+            with open(fastaFile, "w") as fileOut:
+                fileOut.write(">seq1 description\nAAA\nCCC\n>seq2\nGGG\nTTT") # no final newline
+        outputs = [ os.path.join(workDir, x) for x in ["all.cds", "filtered.cds"] ]
+        
+        # Act
+        with contextlib.redirect_stdout(io.StringIO()):
+            concatenate_sequences(fastaFiles, outputs[0])
+            concatenate_sequences(fastaFiles, outputs[1], self.CHIMERAS)
+        
+        # Assert
+        with open(outputs[0], "r") as fileIn:
+            self.assertEqual(fileIn.read().count(">"), 4)
+        with open(outputs[1], "r") as fileIn:
+            self.assertEqual(fileIn.read(), ">annotations1::seq1 description\nAAA\nCCC\n>transcriptome1::seq2\nGGG\nTTT\n")
+
+class TestOutdatedFiles(unittest.TestCase):
+    def _make(self, fileName, age):
+        os.makedirs(os.path.dirname(fileName), exist_ok=True)
+        for suffix in ["", ".ok"]:
+            open(fileName + suffix, "w").close()
+            os.utime(fileName + suffix, (1e9 - age, 1e9 - age))
+    
+    def test_raise_if_outdated(self):
+        cleanup_working_directory()
+        old, new, missing = ( os.path.join(workDir, x) for x in ["old", "new", "missing"] )
+        self._make(old, 100)
+        self._make(new, 0)
+        
+        raise_if_outdated(new, old)
+        raise_if_outdated(new, new)
+        raise_if_outdated(missing, new)
+        with self.assertRaises(FileExistsError):
+            raise_if_outdated(old, new)
+    
+    def test_locate_results(self):
+        "Filtered results should be used if they exist, but only if they were made from the current clusters"
+        # Arrange
+        cleanup_working_directory()
+        locations = Locations(workDir)
+        raw = os.path.join(locations.analysisDir, locations.clusterFile)
+        filtered = os.path.join(locations.filterDir, locations.filteredClusterFile)
+        def locate():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return _locate_raw_or_filtered_results(locations)
+        
+        # Act & Assert
+        self._make(os.path.join(locations.analysisDir, "run_379df7a68ec7f39d3f02", locations.clusterFile), 0)
+        with self.assertRaises(FileNotFoundError):
+            locate() # only has results from an older version of BINge
+        
+        self._make(raw, 100)
+        self.assertEqual(locate(), raw)
+        self._make(filtered, 50)
+        self.assertEqual(locate(), filtered)
+        self._make(raw, 0)
+        with self.assertRaises(FileExistsError):
+            locate()
+        
+        self._make(filtered, 0)
+        os.unlink(filtered + ".ok")
+        with self.assertRaises(FileNotFoundError):
+            locate()
+    
+    def test_salmon_chimera_warning(self):
+        cleanup_working_directory()
+        locations = Locations(workDir)
+        for directory in [locations.analysisDir, locations.salmonDir]:
+            os.makedirs(directory)
+        def warns():
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                _warn_if_salmon_outdated(locations)
+            return "WARNING" in output.getvalue()
+        
+        self.assertFalse(warns())
+        write_chimeras(os.path.join(locations.analysisDir, locations.chimeraFile), {("annotations1", "seq1")})
+        self.assertTrue(warns())
+        write_chimeras(os.path.join(locations.salmonDir, locations.salmonChimeraFile), {("annotations1", "seq1")})
+        self.assertFalse(warns())
 
 class TestJoinUnbinned(unittest.TestCase):
     @staticmethod
@@ -2405,7 +2154,7 @@ class TestJoinUnbinned(unittest.TestCase):
         "Substitutes one in this many bases"
         return "".join( "ACGT"[("ACGT".index(b) + 1) % 4] if i % every == every - 1 else b for i, b in enumerate(seq) )
     
-    def _join(self, sequences, unbinned, binned, minIdentity):
+    def _search(self, sequences, unbinned, binned):
         mmseqs = shutil.which("mmseqs")
         if mmseqs == None:
             self.skipTest("MMseqs2 is not installed")
@@ -2415,12 +2164,13 @@ class TestJoinUnbinned(unittest.TestCase):
                 fileOut.write("".join( f">{seqID}\n{seq}\n" for seqID, seq in seqs.items() ))
         records = FastaCollection([ os.path.join(workDir, f"{prefix}.cds") for prefix in sequences ])
         before = set(os.listdir(workDir))
-        result = join_unbinned_clusters(unbinned, binned, records, minIdentity, os.path.dirname(mmseqs), 1,
-                                        os.path.join(workDir, "mmseqs_tmp"), workDir)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = search_binned_sequences(unbinned, binned, records, os.path.dirname(mmseqs), 1,
+                                             os.path.join(workDir, "mmseqs_tmp"), workDir)
         self.assertEqual(set(os.listdir(workDir)) - before, {"mmseqs_tmp"}, "Temporary files should be cleaned up")
         return result
     
-    def test_join_unbinned_clusters(self):
+    def test_unbinned_sequences(self):
         # Arrange
         random.seed(1)
         gene1, gene2, gene3 = ( "".join(random.choices("ACGT", k=900)) for _ in range(3) )
@@ -2428,27 +2178,42 @@ class TestJoinUnbinned(unittest.TestCase):
         sequences = {
             "annotations1": {"g1": gene1, "g1_short": gene1[:300], "g2": gene2},
             "transcriptome1": {"relative": relative, "relative_b": relative[:600], "distant": distant, "novel": gene3,
-                               "fusion": gene1[:300] + gene3} # only 25% of this matches
+                               "partial": gene1[:300] + gene3, # only 25% of this matches
+                               "chimera": relative + distant}
         }
         binned = {4: {("annotations1", "g1"), ("annotations1", "g1_short")}, 7: {("annotations1", "g2")}}
         t = lambda *ids: [ ("transcriptome1", x) for x in ids ]
-        unbinned = {0: t("relative", "relative_b"), 1: t("distant"), 2: t("novel"), 3: t("fusion")}
         
-        # Act & Assert
-        self.assertEqual(self._join(sequences, unbinned, binned, 93.0), {0: 4})
-        self.assertEqual(self._join(sequences, unbinned, binned, 85.0), {0: 4, 1: 7})
-        self.assertEqual(self._join(sequences, {0: t("relative", "distant", "novel")}, binned, 85.0), {},
+        # Act
+        matches = self._search(sequences, set(t(*sequences["transcriptome1"])), binned)
+        
+        # Assert
+        self.assertEqual({ x["cluster"] for x in matches[t("chimera")[0]] }, {4, 7})
+        self.assertNotIn(t("novel")[0], matches)
+        
+        self.assertEqual(find_unbinned_chimeras(matches, 85.0), set(t("chimera")))
+        self.assertEqual(find_unbinned_chimeras(matches, 93.0), set(), "Second gene is not similar enough")
+        
+        unbinned = {0: t("relative", "relative_b"), 1: t("distant"), 2: t("novel"), 3: t("partial")}
+        self.assertEqual(join_unbinned_clusters(unbinned, matches, 93.0), {0: 4})
+        self.assertEqual(join_unbinned_clusters(unbinned, matches, 85.0), {0: 4, 1: 7})
+        self.assertEqual(join_unbinned_clusters({0: t("relative", "distant", "novel")}, matches, 85.0), {},
                          "Should need at least half of the sequences to agree")
-        self.assertEqual(self._join(sequences, {0: t("relative", "novel")}, binned, 85.0), {0: 4})
+        self.assertEqual(join_unbinned_clusters({0: t("relative", "novel")}, matches, 85.0), {0: 4})
     
-    def test_nothing_to_join(self):
-        self.assertEqual(join_unbinned_clusters({}, {0: {("a", "b")}}, None, 90.0, None, 1, None, None), {})
-        self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, None, 90.0, None, 1, None, None), {})
+    def test_chimera_genes_must_be_separate(self):
+        match = lambda cluster, start, end, clusterCoverage=0.9: {"cluster": cluster, "identity": 99.0, "start": start,
+                                                                 "end": end, "coverage": 0.5, "clusterCoverage": clusterCoverage}
+        isChimera = lambda *x: find_unbinned_chimeras({"seq": list(x)}, 95.0) == {"seq"}
+        self.assertTrue(isChimera(match(1, 1, 500), match(2, 501, 900)))
+        self.assertTrue(isChimera(match(1, 1, 500), match(3, 10, 490), match(2, 501, 900)))
+        self.assertFalse(isChimera(match(1, 1, 500), match(2, 400, 900)), "Matches overlap")
+        self.assertFalse(isChimera(match(1, 1, 500), match(2, 501, 900, 0.4)), "Doesn't contain most of the second gene")
     
-    def test_identity_is_deprecated(self):
-        "Commands from previous versions should still work, but give the same result regardless of --identity"
-        self.assertEqual(get_parameters_hash(SimpleNamespace(identity=0.85, clusterVoteThreshold=0.66)),
-                         get_parameters_hash(SimpleNamespace(identity=None, clusterVoteThreshold=0.66)))
+    def test_nothing_to_search(self):
+        self.assertEqual(search_binned_sequences(set(), {0: {("a", "b")}}, None, None, 1, None, None), {})
+        self.assertEqual(search_binned_sequences({("a", "b")}, {}, None, None, 1, None, None), {})
+        self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, 90.0), {})
 
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):
@@ -2621,27 +2386,6 @@ class TestSequenceKeys(unittest.TestCase):
                          "Both keys should retrieve their own (identical) sequence")
         self.assertNotIn(("transcriptome1", "genome1.1.mrna"), records, "Unknown files should not be found")
 
-    def test_cooccurrence_shared_ids(self):
-        'Identical IDs from different files should be clustered as distinct sequences'
-        # Arrange
-        bin1 = Bin("contig1", 1, 100)
-        bin1.add(("annotations1", "gene1"))
-        bin1.add(("annotations2", "gene1"))
-        bin2 = Bin("contig2", 1, 100)
-        bin2.add(("annotations1", "gene2"))
-
-        binBundle = BinBundle()
-        binBundle.add(bin1)
-        binBundle.add(bin2)
-
-        # Act
-        clusterDict, eliminations = binBundle.cluster_by_cooccurrence()
-        clusters = sorted([ sorted(seqKeys) for seqKeys in clusterDict.values() ])
-
-        # Assert
-        self.assertEqual(clusters, [[("annotations1", "gene1"), ("annotations2", "gene1")], [("annotations1", "gene2")]],
-                         "Both 'gene1' sequences should cluster together, separately from 'gene2'")
-
 class TestEvaluation(unittest.TestCase):
     HEADER = "#BINge clustering information file\ncluster_num\tsequence_id\tcluster_type"
     
@@ -2754,6 +2498,78 @@ class TestEvaluation(unittest.TestCase):
         self.assertEqual(len({ groupDict[x] for x in [1, 10, 20, 30] }), 1)
         self.assertEqual(groupDict[2], groupDict[11])
         self.assertNotEqual(groupDict[1], groupDict[2])
+
+class TestReadSeparability(unittest.TestCase):
+    def test_hash_reads(self):
+        "Hashes should be the same only for identical reads, regardless of where they are in a sequence"
+        random.seed(3)
+        seq = "".join(random.choices("ACGT", k=300))
+        self.assertEqual(len(hash_reads(seq.encode(), 50)), 251)
+        part, moved = seq[100:200], f"GATTACA{seq[100:200].lower()}"
+        self.assertEqual(set(hash_reads(part.encode(), 50)), set(hash_reads(seq.encode(), 50)) & set(hash_reads(moved.encode(), 50)),
+                         "Should ignore position and case")
+        self.assertEqual(len(hash_reads(seq[:49].encode(), 50)), 0, "Sequence is shorter than a read")
+        self.assertEqual(len(hash_reads((seq[:60] + "N" + seq[60:120]).encode(), 50)), 22, "Should leave out reads with ambiguous bases")
+        self.assertEqual(len(hash_reads(b"A" * 100, 50)), 1, "Should only count distinct reads")
+    
+    def test_shared_reads_match_simple_implementation(self):
+        # Arrange
+        random.seed(4)
+        gene1, gene2, gene3, repeat = ( "".join(random.choices("ACGT", k=k)) for k in [300, 200, 250, 60] )
+        sequences = {"g1.1": gene1, "g1.2": gene1[:200] + repeat, "g2.1": gene2 + repeat, "g3.1": gene3,
+                     "g4.1": gene3[:240] + "A" * 10, "g5.1": "ACGT", "other": gene1}
+        geneDict = {"g1.1": 0, "g1.2": 0, "g2.1": 1, "g3.1": 2, "g4.1": 3, "g5.1": 4}
+        reads = [set() for _ in range(5)]
+        for seqID, gene in geneDict.items():
+            seq = sequences[seqID]
+            reads[gene].update( seq[i:i+30] for i in range(len(seq) - 29) )
+        expected = { (i, j): len(reads[i] & reads[j]) / min(len(reads[i]), len(reads[j]))
+                     for i, j in combinations(range(5), 2) if reads[i] & reads[j] }
+        self.assertEqual(set(expected), {(0, 1), (2, 3)})
+        
+        # Act
+        geneI, geneJ, shared, numFound = find_shared_reads(((x, y.encode()) for x, y in sequences.items()), geneDict, 30)
+        
+        # Assert
+        self.assertEqual(numFound, 6)
+        self.assertEqual(dict(zip(zip(geneI.tolist(), geneJ.tolist()), shared.tolist())), expected)
+        self.assertEqual(len(set(group_genes(5, geneI, geneJ, shared, 0.75))), 4, "Only genes 2 and 3 are inseparable")
+        self.assertEqual(len(set(group_genes(5, geneI, geneJ, shared, 0.01))), 3)
+    
+    def test_no_shared_reads(self):
+        geneI, geneJ, shared, _ = find_shared_reads([("a", b"ACGTACGTAC"), ("b", b"GGGGGCCCCC")], {"a": 0, "b": 1}, 5)
+        self.assertEqual(len(shared), 0)
+        self.assertEqual(len(set(group_genes(2, geneI, geneJ, shared, 0.75))), 2)
+    
+    def test_script(self):
+        "Genes which can't be told apart should be expected to cluster together"
+        # Arrange
+        cleanup_working_directory()
+        random.seed(6)
+        seq = "".join(random.choices("ACGT", k=300))
+        gff3File, fastaFile, clusterFile, outputFile = ( os.path.join(workDir, x) for x in ["a.gff3", "a.cds", "a.tsv", "a.txt"] )
+        with open(gff3File, "w") as fileOut:
+            for gene in ["g1", "g2", "g3"]:
+                fileOut.write(f"chr1\tx\tgene\t1\t9\t.\t+\t.\tID={gene}\n")
+                for mrna in ["a", "b"]:
+                    fileOut.write(f"chr1\tx\tmRNA\t1\t9\t.\t+\t.\tID={gene}{mrna};Parent={gene}\n")
+        with open(fastaFile, "w") as fileOut:
+            fileOut.write("".join( f">{gene}{mrna}\n{seq if gene != 'g3' else seq[::-1]}\n" for gene in ["g1", "g2", "g3"] for mrna in "ab" ))
+        results = BINge_Results()
+        results.binned = {0: { ("annotations1", x) for x in ["g1a", "g1b", "g2a", "g2b"] }}
+        results.write(clusterFile)
+        
+        # Act
+        returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "utilities", "evaluate_read_separability.py"),
+                                                     "-g", gff3File, "-f", fastaFile, "-c", clusterFile, "-p", "binge", "-o", outputFile])
+        
+        # Assert
+        self.assertEqual((returncode, stderr), (0, ""))
+        with open(outputFile, "r") as fileIn:
+            output = dict( line.rstrip("\n").split("\t") for line in fileIn if "\t" in line )
+        self.assertEqual(output["Number of genes after grouping those with shared reads"], "2")
+        self.assertEqual(output["Number of genes missing from clusters"], "1")
+        self.assertEqual(float(output["Adjusted Rand Index Score"]), 1.0)
 
 class TestExternalPrograms(unittest.TestCase):
     'External program messages change between versions, so success should be judged by exit code alone'

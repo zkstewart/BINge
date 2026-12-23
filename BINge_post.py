@@ -15,9 +15,9 @@ from goatools import obo_parser
 from modules.fasta_handling import FastaCollection
 from modules.salmon import Salmon_DB, Salmon, SalmonQC
 from modules.mmseqs import MM_DB, MMseqs
-from modules.validation import validate_blast_args, validate_salmon_args, validate_filter_args, \
+from modules.validation import raise_if_outdated, validate_blast_args, validate_salmon_args, validate_filter_args, \
     validate_representatives_args, validate_dge_args, validate_annotate_args, touch_ok
-from modules.parsing import BINge_Results, BLAST_Results, \
+from modules.parsing import BINge_Results, BLAST_Results, write_chimeras, parse_chimeras, \
     parse_quants, parse_gff3_ids, locate_read_files, parse_binge_representatives
 from modules.annotation import init_table, parse_idmap, update_table_with_gos, \
     update_table_with_seq_details
@@ -125,7 +125,7 @@ def determine_if_1x_filter(transcriptCounts, seqIDs, transcriptRecords, readLeng
     
     return has1x
 
-def concatenate_sequences(sequenceFiles, outputFileName):
+def concatenate_sequences(sequenceFiles, outputFileName, toExclude=set()):
     '''
     Helper function to concatenate all sequence files into a single file, as needed
     when running BLAST or salmon read quantification. Sequence IDs are namespaced
@@ -136,6 +136,8 @@ def concatenate_sequences(sequenceFiles, outputFileName):
         sequenceFiles -- a list of strings indicating the locations of FASTA files to
                          concatenate.
         outputFileName -- a string indicating the location of the output file.
+        toExclude -- (OPTIONAL) a set of sequence keys i.e., (prefix, seqID) tuples for sequences
+                     which should not be written to file.
     '''
     if not (os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok")):
         print("# Concatenating all sequence files into a single file...")
@@ -143,12 +145,15 @@ def concatenate_sequences(sequenceFiles, outputFileName):
             for fastaFile in sequenceFiles:
                 prefix = prefix_from_file(fastaFile)
                 with open(fastaFile, "r") as fileIn:
+                    isExcluded = False
                     for line in fileIn:
                         if line.startswith(">"):
+                            seqID = line[1:].split(None, 1)[0]
+                            "Alignment programs can drop the start of an ID like 'gnl|seqID'"
+                            isExcluded = (prefix, seqID) in toExclude or (prefix, seqID.split("|", 1)[-1]) in toExclude
                             line = ">" + key_to_str((prefix, line[1:]))
-                        fileOut.write(line)
-                if not line.endswith("\n"):
-                    fileOut.write("\n")
+                        if not isExcluded:
+                            fileOut.write(line if line.endswith("\n") else f"{line}\n")
         touch_ok(outputFileName)
 
 def format_representative(clusterNum, representativeID, representativeSeq):
@@ -274,7 +279,8 @@ def main():
     salmonDescription = """'salmon' aims to quantify sequences used during BINge clustering
     with reads from one or more FASTQ files. This information can be used to filter clusters
     or pick representatives of clusters. It also allows for their downstream use in DGE
-    analysis."""
+    analysis. BINge 'cluster' must be run first, since any chimeras that it finds are left out
+    so that their reads are assigned to the genes they really belong to."""
     
     filterDescription = """'filter' aims to remove low-quality clusters from a BINge
     clustering analysis on the basis of various biological evidence. These can include
@@ -444,11 +450,6 @@ def main():
                          default=1)
     
     # Filter-subparser arguments
-    fparser.add_argument("--analysis", dest="analysisFolder",
-                         required=False,
-                         help="""Specify the analysis folder to filter; if not provided,
-                         the most recent analysis folder will be used""",
-                         default="most_recent")
     ## Optional (flags)
     fparser.add_argument("--justDropUnbinned", dest="justDropUnbinned",
                          required=False,
@@ -506,11 +507,6 @@ def main():
                          default=600)
     
     # Representatives-subparser arguments
-    rparser.add_argument("--analysis", dest="analysisFolder",
-                         required=False,
-                         help="""Specify the analysis or filter folder to obtain representatives from;
-                         if not provided, the most recent folder will be used""",
-                         default="most_recent")
     ## Optional (flags)
     rparser.add_argument("--useGFF3", dest="useGFF3",
                          required=False,
@@ -539,11 +535,6 @@ def main():
                          default=1e-10)
     
     # DGE-subparser arguments
-    dparser.add_argument("--analysis", dest="analysisFolder",
-                         required=False,
-                         help="""Specify the analysis or filter folder to run DGE on;
-                         if not provided, the most recent folder will be used""",
-                         default="most_recent")
     
     # Annotate-subparser arguments
     aparser.add_argument("-id", dest="idmappingFile",
@@ -552,11 +543,6 @@ def main():
     aparser.add_argument("-io", dest="oboFile",
                          required=True,
                          help="Specify the location of a 'go.obo' file.")
-    aparser.add_argument("--analysis", dest="analysisFolder",
-                         required=False,
-                         help="""Specify the analysis or filter folder to annotate clusters for;
-                         if not provided, the most recent folder will be used.""",
-                         default="most_recent")
     ## Optional (parameters)
     aparser.add_argument("--evalue", dest="evalue",
                          required=False,
@@ -673,7 +659,18 @@ def smain(args, locations):
     
     # Concatenate all FASTA files into a single file
     concatFileName = os.path.join(locations.salmonDir, f"concatenated.cds")
-    concatenate_sequences(args.sequenceFiles, concatFileName)
+    chimeras = parse_chimeras(args.chimeraFile)
+    salmonChimeraFile = os.path.join(locations.salmonDir, locations.salmonChimeraFile)
+    if os.path.exists(concatFileName + ".ok"):
+        "Resume a previous run only if it left out the same sequences"
+        previous = parse_chimeras(salmonChimeraFile) if os.path.isfile(salmonChimeraFile) else set()
+        if previous != chimeras:
+            raise FileExistsError(f"salmon has already been run in '{locations.salmonDir}', but with different " +
+                                  f"chimeras left out to those found by 'cluster'. Move or delete this " +
+                                  "folder to run salmon again.")
+    write_chimeras(salmonChimeraFile, chimeras)
+    print(f"# {len(chimeras)} chimeras will be left out, so that their reads are assigned to the genes they belong to")
+    concatenate_sequences(args.sequenceFiles, concatFileName, chimeras)
     
     # Establish the salmon target database
     targetDB = Salmon_DB(concatFileName, os.path.dirname(args.salmonExe),
@@ -707,17 +704,8 @@ def smain(args, locations):
     print("Salmon quant complete!")
 
 def fmain(args, locations):
-    # Set up filter directory for this run
+    # Set up filter directory
     os.makedirs(locations.filterDir, exist_ok=True)
-    
-    filterRunName = os.path.basename(args.runDir)
-    filterRunDir = os.path.join(locations.filterDir, filterRunName)
-    os.makedirs(filterRunDir, exist_ok=True)
-    
-    mostRecentDir = os.path.join(locations.filterDir, "most_recent")
-    if os.path.exists(mostRecentDir) or os.path.islink(mostRecentDir):
-        os.unlink(mostRecentDir)
-    os.symlink(filterRunDir, mostRecentDir)
     
     # Load the argument objects to identify our input files
     targetGenomes, annotatedGenomes, transcriptomes, _ = json_to_inputs(locations) # do not need isMicrobial bool
@@ -736,10 +724,10 @@ def fmain(args, locations):
                              "what input files are available for this analysis.")
     
     # Figure out if we've already filtered this run and exit if so
-    outputFileName = os.path.join(filterRunDir, locations.filteredClusterFile)
+    outputFileName = os.path.join(locations.filterDir, locations.filteredClusterFile)
     if os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok"):
         raise FileExistsError(f"A filtered BINge output file '{locations.filteredClusterFile}' " +
-                              f"and its .ok file already exists within '{filterRunDir}'; " +
+                              f"and its .ok file already exists within '{locations.filterDir}'; " +
                               "this program will not overwrite an existing file. " +
                               "To resume or overwrite, move/rename/delete this file then try again.")
     
@@ -876,17 +864,8 @@ def fmain(args, locations):
     print("Filtering complete!")
 
 def rmain(args, locations):
-    # Set up representatives directory for this run
+    # Set up representatives directory
     os.makedirs(locations.representativesDir, exist_ok=True)
-    
-    reprRunName = os.path.basename(os.path.dirname(args.bingeFile))
-    reprRunDir = os.path.join(locations.representativesDir, reprRunName)
-    os.makedirs(reprRunDir, exist_ok=True)
-    
-    mostRecentDir = os.path.join(locations.representativesDir, "most_recent")
-    if os.path.exists(mostRecentDir) or os.path.islink(mostRecentDir):
-        os.unlink(mostRecentDir)
-    os.symlink(reprRunDir, mostRecentDir)
     
     # Load the argument objects to identify our input files
     targetGenomes, annotatedGenomes, transcriptomes, _ = json_to_inputs(locations) # do not need isMicrobial bool
@@ -905,10 +884,10 @@ def rmain(args, locations):
     
     # Figure out if we've already gotten representatives for this run and exit if so
     for fileName in [locations.representativeMRNA, locations.representativeCDS, locations.representativeAA]:
-        outputFileName = os.path.join(reprRunDir, fileName)
+        outputFileName = os.path.join(locations.representativesDir, fileName)
         if os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok"):
             raise FileExistsError(f"A BINge representative file '{fileName}' " +
-                                  f"and its .ok file already exists within '{reprRunDir}'; " +
+                                  f"and its .ok file already exists within '{locations.representativesDir}'; " +
                                   "this program will not overwrite an existing file. " +
                                   "To resume or overwrite, move/rename/delete this file then try again.")
     
@@ -948,9 +927,9 @@ def rmain(args, locations):
         quantCollection = None
     
     # Write cluster representatives to file
-    with open(os.path.join(reprRunDir, locations.representativeMRNA), "w") as mrnaOut, \
-    open(os.path.join(reprRunDir, locations.representativeCDS), "w") as cdsOut, \
-    open(os.path.join(reprRunDir, locations.representativeAA), "w") as aaOut:
+    with open(os.path.join(locations.representativesDir, locations.representativeMRNA), "w") as mrnaOut, \
+    open(os.path.join(locations.representativesDir, locations.representativeCDS), "w") as cdsOut, \
+    open(os.path.join(locations.representativesDir, locations.representativeAA), "w") as aaOut:
         for clusterID, seqIDs in bingeResults:
             # Handle single sequence clusters (by just choosing the sequence)
             if len(seqIDs) == 1:
@@ -1030,31 +1009,27 @@ def rmain(args, locations):
             aaOut.write(aaString)
         
         # Touch .ok files after writing all outputs
-        touch_ok(os.path.join(reprRunDir, locations.representativeMRNA))
-        touch_ok(os.path.join(reprRunDir, locations.representativeCDS))
-        touch_ok(os.path.join(reprRunDir, locations.representativeAA))
+        touch_ok(os.path.join(locations.representativesDir, locations.representativeMRNA))
+        touch_ok(os.path.join(locations.representativesDir, locations.representativeCDS))
+        touch_ok(os.path.join(locations.representativesDir, locations.representativeAA))
     
     print("Representative picking complete!")
 
 def dmain(args, locations):
-    # Set up DGE directory for this run
+    # Set up DGE directory
     os.makedirs(locations.dgeDir, exist_ok=True)
     
-    dgeRunName = os.path.basename(os.path.dirname(args.bingeFile))
-    dgeRunName = os.path.join(locations.dgeDir, dgeRunName)
-    os.makedirs(dgeRunName, exist_ok=True)
-    
-    mostRecentDir = os.path.join(locations.dgeDir, "most_recent")
-    if os.path.exists(mostRecentDir) or os.path.islink(mostRecentDir):
-        os.unlink(mostRecentDir)
-    os.symlink(dgeRunName, mostRecentDir)
+    # Prevent outdated files from being used
+    for fileName in [locations.tx2geneFile, locations.salmonQCFile, locations.salmonSampleFile]:
+        for sourceFile in [args.bingeFile, *map(os.path.dirname, args.salmonFiles)]:
+            raise_if_outdated(os.path.join(locations.dgeDir, fileName), sourceFile)
     
     # Parse the BINge cluster file
     bingeResults = BINge_Results()
     bingeResults.parse(args.bingeFile)
     
     # Generate tx2gene file (if not already done)
-    tx2geneFile = os.path.join(dgeRunName, locations.tx2geneFile)
+    tx2geneFile = os.path.join(locations.dgeDir, locations.tx2geneFile)
     if not (os.path.exists(tx2geneFile) and os.path.exists(tx2geneFile + ".ok")):
         print(f"# Generating '{locations.tx2geneFile}' file for cluster count summarisation...")
         write_tx2gene(tx2geneFile, bingeResults)
@@ -1064,21 +1039,21 @@ def dmain(args, locations):
     salmonDirs = [ os.path.dirname(salmonFile) for salmonFile in args.salmonFiles ]
     
     # Tabulate salmon QC metrics (if not already done)
-    salmonQCFile = os.path.join(dgeRunName, locations.salmonQCFile)
+    salmonQCFile = os.path.join(locations.dgeDir, locations.salmonQCFile)
     if not (os.path.exists(salmonQCFile) and os.path.exists(salmonQCFile + ".ok")):
         print(f"# Generating '{locations.salmonQCFile}' file for salmon QC assessment...")
         write_salmonQC(salmonDirs, salmonQCFile, bingeResults)
         touch_ok(salmonQCFile)
     
     # Write list of samples for DGE analysis (if not already done)
-    sampleFile = os.path.join(dgeRunName, locations.salmonSampleFile)
+    sampleFile = os.path.join(locations.dgeDir, locations.salmonSampleFile)
     if not (os.path.exists(sampleFile) and os.path.exists(sampleFile + ".ok")):
         print(f"# Generating '{locations.salmonSampleFile}' file for sample name listing...")
         write_samples(salmonDirs, sampleFile)
         touch_ok(sampleFile)
     
     # Generate R script for DGE analysis (if not already done)
-    rScriptFile = os.path.join(dgeRunName, locations.rScriptFile)
+    rScriptFile = os.path.join(locations.dgeDir, locations.rScriptFile)
     if not (os.path.exists(rScriptFile) and os.path.exists(rScriptFile + ".ok")):
         print(f"# Generating '{locations.rScriptFile}' file for DGE analysis...")
         write_r_script(locations.salmonDir, sampleFile, tx2geneFile, rScriptFile)
@@ -1087,33 +1062,24 @@ def dmain(args, locations):
     print("DGE preparation complete!")
 
 def amain(args, locations):
-    # Set up annotate directory for this run
+    # Set up annotate directory
     os.makedirs(locations.annotateDir, exist_ok=True)
     
-    annotateRunName = os.path.basename(os.path.dirname(args.bingeFile))
-    annotateRunDir = os.path.join(locations.annotateDir, annotateRunName)
-    os.makedirs(annotateRunDir, exist_ok=True)
-    
-    mostRecentDir = os.path.join(locations.annotateDir, "most_recent")
-    if os.path.exists(mostRecentDir) or os.path.islink(mostRecentDir):
-        os.unlink(mostRecentDir)
-    os.symlink(annotateRunDir, mostRecentDir)
-    
     # Figure out if we've already annotated this run and exit if so
-    outputFileName = os.path.join(annotateRunDir, locations.annotationFile)
+    outputFileName = os.path.join(locations.annotateDir, locations.annotationFile)
     if os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok"):
         raise FileExistsError(f"A BINge annotation file '{locations.annotationFile}' " +
-                              f"and its .ok file already exists within '{annotateRunDir}'; " +
+                              f"and its .ok file already exists within '{locations.annotateDir}'; " +
                               "this program will not overwrite an existing file. " +
                               "To resume or overwrite, move/rename/delete this file then try again.")
     
     # Validate representatives file
     "Just use the .aa file since it will be the smallest and IDs are the same across all files"
-    representativesFasta = os.path.join(locations.representativesDir, annotateRunName,
-                                        locations.representativeAA)
+    representativesFasta = os.path.join(locations.representativesDir, locations.representativeAA)
     if not (os.path.exists(representativesFasta) and os.path.exists(representativesFasta + ".ok")):
         raise FileNotFoundError(f"Unable to locate '{representativesFasta}' or '{representativesFasta}.ok'; " +
                                 "have you run 'representatives' yet?")
+    raise_if_outdated(representativesFasta, args.bingeFile)
     
     # Parse the representatives file to find the sequences we need
     _, repToClust = parse_binge_representatives(representativesFasta)
@@ -1123,7 +1089,7 @@ def amain(args, locations):
     goObo = obo_parser.GODag(args.oboFile)
     
     # Step 1: initial parse of BLAST file to begin formatting the annotation table
-    step1File = os.path.join(annotateRunDir, "tmp.step1.tsv") # will overwrite if exists
+    step1File = os.path.join(locations.annotateDir, "tmp.step1.tsv") # will overwrite if exists
     hitMapDict = init_table(
         repToClust,
         args.blastFile, args.evalue, args.numHits,
@@ -1133,7 +1099,7 @@ def amain(args, locations):
     parse_idmap(args.idmappingFile, hitMapDict)
     
     # Step 3: update the annotation table with GOs
-    step3File = os.path.join(annotateRunDir,  "tmp.step3.tsv")
+    step3File = os.path.join(locations.annotateDir,  "tmp.step3.tsv")
     update_table_with_gos(step1File, step3File, hitMapDict, goObo)
     os.unlink(step1File) # clean up first temporary file now that it has been used
     
