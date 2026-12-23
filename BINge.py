@@ -12,17 +12,17 @@
 
 import os, argparse, sys, pickle, json
 import concurrent.futures
-from hashlib import sha256
 from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from modules.bins import BinBundle
-from modules.bin_handling import GmapBinProcess, generate_bin_collections, populate_bin_collections
+from modules.placement import PlacementProcess, get_placements
+from modules.overlaps import cluster_by_overlap
 from modules.gmap_handling import auto_gmapping
 from modules.minimap2 import auto_minimapping
-from modules.clustering import cluster_unbinned_sequences, join_unbinned_clusters
-from modules.parsing import BINge_Results
+from modules.clustering import cluster_unbinned_sequences, search_binned_sequences, \
+    find_unbinned_chimeras, join_unbinned_clusters
+from modules.parsing import BINge_Results, write_chimeras, parse_chimeras
 from modules.validation import validate_args, validate_init_args, \
     validate_cluster_args, validate_view_args, validate_fasta, \
     check_for_duplicates, check_for_seqid_consistency, handle_symlink_change, touch_ok
@@ -31,7 +31,7 @@ from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
 from _version import __version__
 
-HASHING_PARAMS = ["clusterVoteThreshold"]
+RUN_PARAMS = ["unbinnedClusterer", "mmseqsEvalue", "mmseqsCoverage", "mmseqsMode", "mmseqsSensitivity", "mmseqsSteps"]
 
 # Define functions
 def setup_working_directory(targetGenomeFiles, annotatedGenomeFiles, txomeFiles, locations):
@@ -90,53 +90,20 @@ def setup_working_directory(targetGenomeFiles, annotatedGenomeFiles, txomeFiles,
     
     return targetGenomes, annotatedGenomes, transcriptomes
 
-def get_unbinned_sequence_ids(bingeResults, eliminatedIDs, transcriptRecords):
+def get_unbinned_sequence_ids(clusterDict, chimeras, transcriptRecords):
     '''
-    Compares one or more BinBundle objects against the transcript sequences
-    to see if any sequences indicated in transcriptRecords do not exist in
-    any Bins.
+    Finds any sequences in transcriptRecords which have not been clustered yet.
     
     Parameters:
-        bingeResults -- a BINge_Results object with .binned dictionary
-        eliminatedIDs -- a set containing sequence keys i.e., (prefix, seqID) tuples
-                         which are not to be considered for clustering.
+        clusterDict -- a dictionary where values are sets of sequence keys i.e., (prefix, seqID) tuples
+        chimeras -- a set containing sequence keys which are not to be considered for clustering.
         transcriptRecords -- a FastaCollection for instant lookup of sequences
     Returns:
         unbinnedIDs -- a set containing sequence keys that were not binned by BINge's
                        main clustering process.
     '''
-    binnedIDs = []
-    for seqKeys in bingeResults.binned.values():
-        binnedIDs.extend(seqKeys)
-    binnedIDs = set(binnedIDs)
-    binnedIDs = binnedIDs.union(eliminatedIDs)
-
-    unbinnedIDs = set()
-    for seqKey in transcriptRecords:
-        if seqKey not in binnedIDs:
-            unbinnedIDs.add(seqKey)
-
-    return unbinnedIDs
-
-def get_parameters_hash(args, hashLen=20):
-    '''
-    Function to receive the arguments associated with BINge.py and generate a hash
-    unique to this run. This hash can be used for pickle persistance of data which
-    will enable the program to resume from the point that BINge's operations finish
-    and the external clustering begins.
-    
-    Parameters:
-        args -- the Argparse object associated with the main BINge.py function.
-        hashLen -- an integer indicating the length of the hash to generate (default=20)
-    Returns:
-        paramHash -- a sha256 hash string of the parameters
-    '''
-    strForHash = ""
-    for param in HASHING_PARAMS:
-        strForHash += str(args.__dict__[param])
-    paramHash = sha256(bytes(strForHash, 'utf-8')).hexdigest()
-    
-    return paramHash[0:hashLen]
+    binnedIDs = set().union(*clusterDict.values(), chimeras)
+    return set( seqKey for seqKey in transcriptRecords if seqKey not in binnedIDs )
 
 ## Main
 def main():
@@ -203,10 +170,10 @@ def main():
     how well your sequences align to the genomes of other species. The --identity parameter of
     previous versions is no longer needed and will be ignored.
     ###
-    Note 4: The --clusterVoteThreshold, based on objective evidence, should be set to 0.5 or
-    0.66. Using a lower value will group more sequences together into fewer clusters, and a higher
-    value will group less sequences together into more clusters. A value of 0.66 is likely to be more
-    biologically correct based on objective evaluation, but the difference is very marginal.
+    Note 4: Sequences are clustered if they overlap each other in the genome(s) by more than half
+    on average. The --clusterVoteThreshold parameter of previous versions is no longer needed and
+    will be ignored. Sequences that contain more than one gene (chimeras) are not clustered, and
+    are instead listed in their own file.
     ###
     Note 5: You're seeing the --help-long format of this message, which means you may want to
     configure the way clustering of unbinned sequences works. Behavioural parameters of several
@@ -357,13 +324,7 @@ def main():
     cparser.add_argument("--clusterVoteThreshold", dest="clusterVoteThreshold",
                          required=False,
                          type=float,
-                         help=hide("""Optionally, specify the clustering vote threshold used when
-                         clustering bins based on sequence ID co-occurrence (default=0.66).
-                         A higher value gives more clusters and a lower value gives fewer
-                         clusters; if you want to be more biologically correct, use 0.66, but
-                         if you want fewer gene clusters, use 0.5.
-                         """),
-                         default=0.66)
+                         help=argparse.SUPPRESS) # deprecated, but allowed so existing commands still work
     cparser.add_argument("--identity", dest="identity",
                          required=False,
                          type=float,
@@ -402,11 +363,6 @@ def main():
                          (default=3)"""),
                          default=3)
     # View-subparser arguments
-    vparser.add_argument("--analysis", dest="analysisFolder",
-                         required=False,
-                         help="""Specify the analysis folder to view by its hash; if not provided,
-                         the most recent analysis folder will be viewed""",
-                         default="most_recent")
     
     args = subParentParser.parse_args()
     validate_args(args) # updates args.workingDirectory
@@ -422,7 +378,7 @@ def main():
         cmain(args, locations)
     elif args.mode == "view":
         print("## BINge.py - Viewing ##")
-        locations = validate_view_args(args) # sets args.runDirName
+        locations = validate_view_args(args)
         vmain(args, locations)
     
     # Print completion flag if we reach this point
@@ -501,68 +457,41 @@ def imain(args, locations):
     print("Initialisation complete!")
 
 def cmain(args, locations):
-    paramHash = get_parameters_hash(args)
-    print(f"# Hash associated with this 'cluster' analysis is {paramHash}")
-    locations.runName = paramHash
-    
-    # Set up analysis directory for this run
+    # Exit if clustering has already been done
+    clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
+    chimeraFile = os.path.join(locations.analysisDir, locations.chimeraFile)
+    if os.path.exists(clusterFile) and os.path.exists(clusterFile + ".ok"):
+        raise FileExistsError(f"A BINge output file already exists at '{clusterFile}'; this program will not " +
+                              f"overwrite existing results. Move or delete '{locations.analysisDir}' if you want to " +
+                              "cluster again.")
     os.makedirs(locations.analysisDir, exist_ok=True)
-    
-    runDir = os.path.join(locations.analysisDir, locations.runName)
-    os.makedirs(runDir, exist_ok=True)
-    
-    mostRecentDir = os.path.join(locations.analysisDir, "most_recent")
-    if os.path.exists(mostRecentDir) or os.path.islink(mostRecentDir):
-        os.unlink(mostRecentDir)
-    os.symlink(runDir, mostRecentDir)
     
     # Load the argument objects to identify our input files
     targetGenomes, annotatedGenomes, transcriptomes, isMicrobial = json_to_inputs(locations)
     args.sequenceFiles = locations.get_sequenceFiles(targetGenomes, annotatedGenomes, transcriptomes, "cds")
     
     # Store the parameters used in this run
-    with open(os.path.join(runDir, locations.parametersFile), "w") as paramOut:
-        json.dump({ param: args.__dict__[param] for param in HASHING_PARAMS }, paramOut)
-    
-    # Figure out if we've already run BINge here before and exit if so
-    outputFileName = os.path.join(runDir, locations.clusterFile)
-    if os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok"):
-        raise FileExistsError(f"A BINge output file already exists within '{runDir}'; " +
-                              "this program will not overwrite an existing file. " +
-                              "To resume or overwrite, move/rename/delete this file then try again.")
+    with open(os.path.join(locations.analysisDir, locations.parametersFile), "w") as paramOut:
+        json.dump({ param: args.__dict__[param] for param in RUN_PARAMS }, paramOut)
     
     # Figure out what our pickle file is called
-    pickleFile = os.path.join(runDir, locations.pickleFile)
+    pickleFile = os.path.join(locations.analysisDir, locations.pickleFile)
     
     # Either load a pickle generated by previous BINge run ...
     if os.path.isfile(pickleFile):
         with open(pickleFile, "rb") as pickleIn:
-            pickledData = pickle.load(pickleIn)
-
-        # Older BINge versions did not store the identity cutoff
-        if len(pickledData) != 3:
-            raise ValueError(f"'{pickleFile}' was generated by an older version of BINge; delete " +
-                             "this file and re-run 'cluster' to continue.")
-        clusterDict, eliminations, joinCutoff = pickledData
+            clusterDict, chimeras, joinCutoff = pickle.load(pickleIn)
         if args.debug:
             print("# An existing pickle file will be loaded to resume program operation.")
     
     # ... error out if it's a directory or something weird ...
     elif os.path.exists(pickleFile):
-        raise FileExistsError(f"'{pickleFile}' already exists within '{runDir}', but is not a file; " +
+        raise FileExistsError(f"'{pickleFile}' already exists, but is not a file; " +
                               "move/delete/fix this to allow BINge to continue.")
     
     # ... or begin pre-external clustering BINge
     else:
-        # Set up a bin collection structure for each genome
-        collectionList = generate_bin_collections(targetGenomes, args.threads, isMicrobial)
-        if args.debug:
-            print(f"# Generated a list with {len(collectionList)} collections")
-            for index, _cl in enumerate(collectionList):
-                print(f"# Collection #{index+1} contains {len(_cl)} bins")
-        
         # Locate GMAP or minimap2 alignments
-        "Bins depend on the order that alignments are added, so sort files for consistent results"
         gmapFiles = [
             os.path.join(locations.mappingDir, f)
             for f in sorted(os.listdir(locations.mappingDir))
@@ -575,54 +504,50 @@ def cmain(args, locations):
                 raise FileNotFoundError(f"The alignment file '{gmapFile}' lacks a .ok flag; rerun initialise " + 
                                         "before attempting to cluster!")
         
-        # Parse alignments into our bin collection with multiple threads
-        collectionList, identitiesPerFile = populate_bin_collections(locations.genomesDir,
-                                                                     collectionList, gmapFiles,
-                                                                     args.threads)
-        joinCutoff = GmapBinProcess.get_join_cutoff(identitiesPerFile)
+        # Find where sequences belong in each genome
+        placementsList, identitiesPerFile = get_placements(targetGenomes, gmapFiles, locations.genomesDir,
+                                                           isMicrobial, args.threads)
+        joinCutoff = PlacementProcess.get_join_cutoff(identitiesPerFile)
         if args.debug:
-            print(f"# Populated collections based on alignments")
-            for index, _cl in enumerate(collectionList):
-                print(f"# Collection #{index+1} now contains {len(_cl)} bins")
+            for targetGenome, placements in zip(targetGenomes, placementsList):
+                print(f"# '{targetGenome.prefix}' contains {len(placements)} sequence placements")
         
-        # Convert collections into a bundle
-        binBundle = BinBundle.create_from_multiple_collections(collectionList)
-        
-        # Cluster bundles across and within genomes
-        clusterDict, eliminations = binBundle.cluster_by_cooccurrence(args.clusterVoteThreshold)
+        # Cluster sequences that overlap each other within and across genomes
+        clusterDict, chimeras = cluster_by_overlap(placementsList)
         if args.debug:
-            print(f"# Clustered bundles (across and within genomes) based on ID occurrence")
-            print(f"# Cluster dictionary contains {len(clusterDict)} clusters")
+            print(f"# Clustered sequences by overlap into {len(clusterDict)} clusters")
+            print(f"# Found {len(chimeras)} chimeras")
         
         # Write pickle file for potential resuming of program
         with open(pickleFile, "wb") as pickleOut:
-            pickle.dump([clusterDict, eliminations, joinCutoff], pickleOut)
+            pickle.dump([clusterDict, chimeras, joinCutoff], pickleOut)
     
-    # Initialise a BINge_Results object for containing cluster results
-    bingeResults = BINge_Results()
-    bingeResults.binned = clusterDict
-    
-    # Cluster remaining unbinned sequences
+    # Find sequences that weren't binned
     transcriptRecords = FastaCollection(args.sequenceFiles)
-    unbinnedIDs = get_unbinned_sequence_ids(bingeResults, eliminations, transcriptRecords)
+    unbinnedIDs = get_unbinned_sequence_ids(clusterDict, chimeras, transcriptRecords)
     if args.debug:
         print(f"# There are {len(unbinnedIDs)} unbinned sequences for external clustering")
     
+    # Compare unbinned sequences to those which were binned, and leave out any chimeras
+    matches = search_binned_sequences(unbinnedIDs, clusterDict, transcriptRecords, args.mmseqsDir,
+                                      args.threads, locations.tmpDir, locations.analysisDir)
+    unbinnedChimeras = find_unbinned_chimeras(matches, joinCutoff)
+    unbinnedIDs = unbinnedIDs.difference(unbinnedChimeras)
+    chimeras = chimeras.union(unbinnedChimeras)
+    
+    # Cluster unbinned sequences with each other
     if len(unbinnedIDs) == 1:
         unbinnedClusterDict = { 0: list(unbinnedIDs) }
     elif len(unbinnedIDs) > 0:
         unbinnedClusterDict = cluster_unbinned_sequences(unbinnedIDs, transcriptRecords,
-                                                         args, locations.tmpDir, runDir)
+                                                         args, locations.tmpDir, locations.analysisDir)
     else:
         unbinnedClusterDict = {} # blank to signal an absence of results
     
     # Join unbinned clusters with the binned cluster they belong to (if any)
     if len(unbinnedIDs) > 0:
-        joinedClusters = join_unbinned_clusters(unbinnedClusterDict, clusterDict, transcriptRecords,
-                                                joinCutoff, args.mmseqsDir, args.threads,
-                                                locations.tmpDir, runDir)
         numJoined = 0
-        for unbinnedNum, binnedNum in joinedClusters.items():
+        for unbinnedNum, binnedNum in join_unbinned_clusters(unbinnedClusterDict, matches, joinCutoff).items():
             seqKeys = unbinnedClusterDict.pop(unbinnedNum)
             clusterDict[binnedNum].update(seqKeys)
             numJoined += len(seqKeys)
@@ -630,23 +555,29 @@ def cmain(args, locations):
               f"(using a minimum identity of {joinCutoff:.1f}% as learned from your data)")
         unbinnedClusterDict = dict(enumerate(unbinnedClusterDict.values())) # keep numbering consecutive
     
-    # Store unbinned clusters in the BINge_results object
+    # Store results in a BINge_Results object
+    bingeResults = BINge_Results()
+    bingeResults.binned = clusterDict
     bingeResults.unbinned = bingeResults.update_unbinned_ids(unbinnedClusterDict)
     
     # Write output of clustering to file
-    bingeResults.write(outputFileName, clusterTypes="all")
-    touch_ok(outputFileName)
+    write_chimeras(chimeraFile, chimeras)
+    print(f"# {len(chimeras)} sequences appear to be chimeras; these were not clustered, and are listed in '{chimeraFile}'")
+    bingeResults.write(clusterFile, clusterTypes="all")
+    touch_ok(clusterFile)
     
     print("Clustering complete!")
 
 def vmain(args, locations):
     # Load the parameters used in the analysis
-    with open(os.path.join(args.runDir, locations.parametersFile), "r") as paramsIn:
-        params = json.load(paramsIn)
-    
-    print(f"# Parameters for '{args.runDir}':")
-    for key, value in params.items():
-        print(f"{key}: {value}")
+    print(f"# Parameters used for clustering in '{locations.workingDirectory}':")
+    parametersFile = os.path.join(locations.analysisDir, locations.parametersFile)
+    if os.path.isfile(parametersFile):
+        with open(parametersFile, "r") as paramsIn:
+            for key, value in json.load(paramsIn).items():
+                print(f"{key}: {value}")
+    else:
+        print("not run yet")
     print()
     
     aligner = locations.aligner
@@ -719,7 +650,7 @@ def vmain(args, locations):
     # Parse the clustering results (if available)
     print("## Clustering results:")
     print("# Raw clustering output:")
-    clusterFile = os.path.join(args.runDir, locations.clusterFile)
+    clusterFile = os.path.join(locations.analysisDir, locations.clusterFile)
     if os.path.exists(clusterFile):
         bingeResults = BINge_Results()
         bingeResults.parse(clusterFile)
@@ -732,14 +663,16 @@ def vmain(args, locations):
         print(f"# Number of sequences in binned clusters: {seqsBinned}")
         print(f"# Number of unbinned clusters: {len(bingeResults.unbinned)}")
         print(f"# Number of sequences in unbinned clusters: {seqsUnbinned}")
+        
+        chimeraFile = os.path.join(locations.analysisDir, locations.chimeraFile)
+        if os.path.exists(chimeraFile):
+            print(f"# Number of chimeras left out of clusters: {len(parse_chimeras(chimeraFile))}")
     else:
         print("No raw clustering result available")
     print()
     
     print("# Filtered clustering output:")
-    filterRunName = os.path.basename(args.runDir)
-    filterRunDir = os.path.join(locations.filterDir, filterRunName)
-    filterClusterFile = os.path.join(filterRunDir, locations.filteredClusterFile)
+    filterClusterFile = os.path.join(locations.filterDir, locations.filteredClusterFile)
     if os.path.exists(filterClusterFile):
         bingeResults = BINge_Results()
         bingeResults.parse(filterClusterFile)

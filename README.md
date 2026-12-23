@@ -85,22 +85,33 @@ Otherwise, refer to the [BINge wiki](https://github.com/zkstewart/BINge/wiki) fo
 Some short but important details concerning BINge follow below.
 
 ## Running an analysis
-When running BINge, each analysis will be given its own hash code to identify it e.g., `run_379df7a68ec7f39d3f02`. If you are running multiple BINge analyses using the same input files (in other words, you are just tweaking optional clustering parameters like the `--clusterVoteThreshold` value), you may want to specify which run to use with the `--analysis` parameter. This is not relevant to salmon or BLAST as they use the input sequences themselves which are not subject to any optional parameters.
+Each working directory contains one set of results, with a folder for each step that you run (e.g., `analysis` for the clusters, then `filter`, `salmon`, and `dge`). Later steps will use your filtered clusters if you have run `BINge_post filter`, or your original clusters if not.
 
-However, if you do not specify a `--analysis` value, all BINge functions will default to using the most recently generated results from any prerequisite steps. In practice, if you are running BINge without tweaking any optional parameters during the clustering process, you do not need to think about run identifiers or hash codes. Just use BINge and it will handle that all for you!
+Use `BINge view -d /location/of/working/directory` to get an overview of your input files and results.
 
-If you are not sure what run you want to be using, try using `BINge view --analysis ...` substituting the `...` with the folder/run name of any outputs you are curious about. It will give you a complete overview of what files and parameters pertain to that analysis.
+Versions before 1.3.0 put results in folders with names like `run_379df7a68ec7f39d3f02`. These are no longer used; run 'cluster' again if you'd like to continue using an old working directory.
+
+## Performance
+The [Performance wiki page](https://github.com/zkstewart/BINge/wiki/Performance) compares the current version of BINge to that used around the time of its publication, and explains how to repeat these evaluations. The scripts for doing so are found in the `utilities` folder.
 
 ## Choosing an aligner
-As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar clustering results, but minimap2 is many times faster. If you want to reproduce or add to results from an older version of BINge, use GMAP.
+As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar results for closely related species, and minimap2 is many times faster. You should consider using GMAP if your species are distantly related (e.g., human and mouse), since it aligns more of their genes to each other. Also use GMAP if you want to reproduce or add to results from an older version of BINge.
 
 Each working directory can only contain the alignments of one program. If you want to try the other aligner, initialise a new directory.
 
 ## Sequences that don't align to a genome
 Sequences which can't be placed in any of your genomes are clustered with each other, and BINge will then find if they belong with sequences that were placed. How similar they need to be is learned from your own data. Previous versions had an `--identity` parameter for this; it is no longer needed, and will be ignored if you specify it.
 
+## How sequences are clustered
+Sequences are clustered if they overlap each other by more than half (on average) in the genomes they are placed on. There are no parameters to tune for this; the `--clusterVoteThreshold` of previous versions will be ignored if you specify it.
+
+## Chimeras
+Some sequences incorrectly contain more than one gene, which can happen during gene prediction or transcriptome assembly. BINge does not cluster these chimeras, since reads from one gene would be counted towards the other. They're listed in the file `BINge_chimeras.tsv` alongside your clustering results.
+
+Chimeras are also left out when running `BINge_post salmon`, so that their reads are assigned to the genes they belong to. This means that 'cluster' must be run before 'salmon'. If you use salmon results from a previous version of BINge, you will be warned to run it again.
+
 ## Rerunning an analysis
-If you try to rerun a previously completed analysis, you might encounter an error indicating that the output file already exists. BINge does not like to overwrite existing results, so you should move, delete, or rename any results before rerunning something performed previously.
+BINge will not overwrite existing results. You should move, delete, or rename the relevant folder before repeating a step. If you run 'cluster' or 'filter' again, then any steps which follow should be redone too; BINge will let you know if it finds files that are outdated.
 
 # How to cite
 Stewart, Z., Perrin, D., Papanicolaou, A., & Prentis, P. (2026). BINge: Multispecies Ortholog Clustering for Differential Gene Expression Analyses. Molecular Ecology Resources, 26(4), e70137.

@@ -5,6 +5,7 @@ from hashlib import sha256
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from mmseqs import MM_Cascade, MM_Linclust, MM_DB
 from external import run_program
+from overlaps import MAJORITY, MAX_CHIMERA_OVERLAP
 
 UNBINNED_IDENTITY = 0.98 # groups isoforms and near-identical copies of a gene, but not much else
 JOIN_COVERAGE = 0.5 # this much of an unbinned sequence must align to a binned one for them to be clustered together
@@ -129,38 +130,33 @@ def cluster_unbinned_sequences(unbinnedIDs, transcriptRecords, args, tmpDir, bin
     # Return cluster dictionary results
     return resultClusters
 
-def join_unbinned_clusters(unbinnedClusters, binnedClusters, transcriptRecords, minIdentity,
-                           mmseqsDir, threads, tmpDir, bingeTmpDir):
+def search_binned_sequences(unbinnedIDs, binnedClusters, transcriptRecords, mmseqsDir, threads,
+                            tmpDir, bingeTmpDir):
     '''
-    Finds clusters of unbinned sequences that belong with an existing binned cluster. This
-    occurs when a sequence's gene is missing from the genome(s) or is too different to be placed,
-    but its orthologs or other isoforms were placed successfully.
-    
-    Unbinned clusters are joined as a whole. At least half of the sequences must have their best
-    match with the same binned cluster.
+    Finds which binned clusters are similar to each unbinned sequence.
     
     Parameters:
-        unbinnedClusters -- a dictionary where keys are integers, and values are lists of
-                            sequence keys, as obtained from cluster_unbinned_sequences().
-        binnedClusters -- a dictionary of the same format (except that values are sets) with
-                          sequences that BINge has binned.
+        unbinnedIDs -- a set containing sequence keys that BINge was unable to bin.
+        binnedClusters -- a dictionary where keys are integers, and values are sets of
+                          sequence keys that BINge has binned.
         transcriptRecords -- a FastaCollection for instant lookup of sequences.
-        minIdentity -- a float in the range 0.0 -> 100.0 with the lowest percentage identity to
-                       consider two sequences as belonging to the same cluster.
         mmseqsDir -- a string indicating the location where the mmseqs executable is found.
         threads -- a positive integer for how many threads to use when running MMseqs2.
         tmpDir -- a string location for where MMseqs2 should write temp files.
         bingeTmpDir -- a string location for where the main BINge run is happening
                        and its temporary files should be written.
     Returns:
-        joinedClusters -- a dictionary linking the keys of unbinnedClusters to the key of the
-                          binnedClusters they belong with; unbinned clusters are not included
-                          if they do not belong with any.
+        matches -- a dictionary linking sequence keys to a list of dictionaries, one for each
+                   binned cluster that it matched, ordered from best to worst with details of:
+                       cluster -- an integer, being a key in binnedClusters.
+                       identity -- a float of the percentage identity.
+                       start / end -- integers for where the match occurs in the unbinned sequence.
+                       coverage -- a float for the proportion of the unbinned sequence that matched.
+                       clusterCoverage -- a float for the proportion of the cluster's sequence that matched.
     '''
-    if len(unbinnedClusters) == 0 or len(binnedClusters) == 0:
+    if len(unbinnedIDs) == 0 or len(binnedClusters) == 0:
         return {}
     
-    unbinnedIDs = [ seqKey for seqKeys in unbinnedClusters.values() for seqKey in seqKeys ]
     queryFile, tmpIDs = write_unbinned_fasta(unbinnedIDs, transcriptRecords, bingeTmpDir)
     targetFile = f"{queryFile}.binned"
     searchFile = f"{queryFile}.search"
@@ -182,33 +178,90 @@ def join_unbinned_clusters(unbinnedClusters, binnedClusters, transcriptRecords, 
             os.path.join(mmseqsDir, "mmseqs"), "easy-search", queryFile, targetFile, searchFile, tmpDir,
             "--search-type", "3", "--strand", "1", # sequences are all CDS in their sense orientation
             "-s", "5.7", "-e", "1e-10", "--max-seqs", "50", "--threads", threads,
-            "--format-output", "query,target,fident,qcov,bits", "--remove-tmp-files", "1"
+            "--format-output", "query,target,fident,bits,qstart,qend,qcov,tcov", "--remove-tmp-files", "1"
         ]
         print("# MMseqs2 searching for binned relatives of unbinned sequences with: " + " ".join(map(str, cmd)))
         run_program(cmd, "MMseqs2 search of unbinned sequences")
         
-        # Get the best match for each sequence
+        # Get the best match to each cluster
         bestMatches = {}
         with open(searchFile, "r") as fileIn:
             for line in fileIn:
-                query, target, identity, coverage, bitscore = line.rstrip("\r\n").split("\t")
-                match = (float(bitscore), float(identity), float(coverage), int(target.split("_")[0]))
-                seqKey = tmpIDs[query]
-                bestMatches[seqKey] = max(match, bestMatches.get(seqKey, match))
+                query, target, identity, bitscore, start, end, coverage, clusterCoverage = line.rstrip("\r\n").split("\t")
+                match = (float(bitscore), float(identity), int(target.split("_")[0]), int(start), int(end),
+                         float(coverage), float(clusterCoverage))
+                theseMatches = bestMatches.setdefault(tmpIDs[query], {})
+                theseMatches[match[2]] = max(match, theseMatches.get(match[2], match))
     finally:
         for fileName in [queryFile, targetFile, searchFile]:
             if os.path.exists(fileName):
                 os.unlink(fileName)
     
-    # Find which clusters should be joined
+    return {
+        seqKey: [
+            { "cluster": cluster, "identity": identity * 100, "start": start, "end": end,
+              "coverage": coverage, "clusterCoverage": clusterCoverage }
+            for _, identity, cluster, start, end, coverage, clusterCoverage in sorted(theseMatches.values(), reverse=True)
+        ]
+        for seqKey, theseMatches in bestMatches.items()
+    }
+
+def find_unbinned_chimeras(matches, minIdentity):
+    '''
+    Finds unbinned sequences that contain more than one gene. Chimeras made from genes that are
+    distant to each other can't be placed in a genome, so are not found when clustering
+    binned sequences.
+    
+    As for binned sequences, a chimera contains more than half of the sequence from
+    two different clusters, with these being in separate parts of the chimera.
+    
+    Parameters:
+        matches -- a dictionary as obtained from search_binned_sequences().
+        minIdentity -- a float in the range 0.0 -> 100.0 with the lowest percentage identity to
+                       consider two sequences as being the same gene.
+    Returns:
+        chimeras -- a set containing the sequence keys of chimeras.
+    '''
+    chimeras = set()
+    for seqKey, theseMatches in matches.items():
+        genes = [ x for x in theseMatches if x["identity"] >= minIdentity and x["clusterCoverage"] > MAJORITY ]
+        for match in genes[1:]:
+            best = genes[0]
+            overlap = min(best["end"], match["end"]) - max(best["start"], match["start"]) + 1
+            shortest = min( x["end"] - x["start"] + 1 for x in [best, match] )
+            if overlap < (MAX_CHIMERA_OVERLAP * shortest):
+                chimeras.add(seqKey)
+                break
+    return chimeras
+
+def join_unbinned_clusters(unbinnedClusters, matches, minIdentity):
+    '''
+    Finds clusters of unbinned sequences that belong with an existing binned cluster. This
+    occurs when a sequence's gene is missing from the genome(s) or is too different to be placed,
+    but its orthologs or other isoforms were placed successfully.
+    
+    Unbinned clusters are joined as a whole. At least half of the sequences must have their best
+    match with the same binned cluster.
+    
+    Parameters:
+        unbinnedClusters -- a dictionary where keys are integers, and values are lists of
+                            sequence keys, as obtained from cluster_unbinned_sequences().
+        matches -- a dictionary as obtained from search_binned_sequences().
+        minIdentity -- a float in the range 0.0 -> 100.0 with the lowest percentage identity to
+                       consider two sequences as belonging to the same cluster.
+    Returns:
+        joinedClusters -- a dictionary linking the keys of unbinnedClusters to the number of the
+                          binned cluster they belong with; unbinned clusters are not included
+                          if they do not belong with any.
+    '''
     joinedClusters = {}
     for unbinnedNum, seqKeys in unbinnedClusters.items():
         votes = Counter()
         for seqKey in seqKeys:
-            if seqKey in bestMatches:
-                _, identity, coverage, binnedNum = bestMatches[seqKey]
-                if (identity * 100) >= minIdentity and coverage >= JOIN_COVERAGE:
-                    votes[binnedNum] += 1
+            if seqKey in matches:
+                best = matches[seqKey][0]
+                if best["identity"] >= minIdentity and best["coverage"] >= JOIN_COVERAGE:
+                    votes[best["cluster"]] += 1
         if len(votes) > 0:
             binnedNum = max(votes, key = lambda x: (votes[x], -x)) # break ties consistently
             if votes[binnedNum] >= (len(seqKeys) / 2):
