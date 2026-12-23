@@ -408,6 +408,36 @@ def flip_clusters(clusterDict, validIDs, seqPrefix=""):
                 numDropped += 1
     return testDict, numDropped
 
+def parse_clusters(args, validIDs):
+    '''
+    Parses the results of any supported program to obtain the cluster number of each sequence.
+    
+    Parameters:
+        args -- the Argparse object with attributes for the .clusterer, .clusterFile, .seqPrefix,
+                .sequenceFile, and .orthofinderName.
+        validIDs -- a dictionary or set containing the sequence IDs to retain.
+    Returns:
+        testDict -- a dictionary where keys are sequence IDs and values are cluster numbers.
+        numDropped -- an integer of the number of sequences not found in validIDs.
+    '''
+    if args.clusterer == "binge":
+        return parse_binge_clusters(args.clusterFile, validIDs, args.sequenceFile, args.seqPrefix)
+    elif args.clusterer == "cdhit":
+        clusterDict = CDHIT.parse_clstr_file(args.clusterFile)
+    elif args.clusterer == "corset":
+        clusterDict = parse_corset_clusters(args.clusterFile)
+    elif args.clusterer == "mmseqs":
+        clusterDict = parse_mmseqs_clusters(args.clusterFile)
+    elif args.clusterer == "orthofinder":
+        clusterDict = parse_orthofinder_clusters(args.clusterFile, args.orthofinderName)
+    elif args.clusterer == "sonicparanoid":
+        clusterDict = parse_sonicparanoid_clusters(args.clusterFile, args.orthofinderName)
+    elif args.clusterer == "pantools":
+        clusterDict = parse_pantools_clusters(args.clusterFile)
+    else:
+        raise NotImplementedError()
+    return flip_clusters(clusterDict, validIDs, args.seqPrefix)
+
 def check_sequence_counts(numTrue, numTest, beTolerant):
     '''
     Checks that the true and test clusters contain the same sequences. As test sequences are
@@ -545,21 +575,8 @@ def print_scores(scores):
     print(f"Rand Index Score = {scores['RI']}; Adjusted Rand Index Score = {scores['ARI']}; " + 
           f"NMI score = {scores['NMI']}; AMI score = {scores['AMI']}; see output file for more details")
 
-## Main
-def main():
-    # User input
-    usage = """%(prog)s can be used to test CD-HIT's, BINge's, or Corset's clustering on an existing 
-    genome annotation. Provide a GFF3 file for a species with a high-quality annotation inclusive
-    of alternatively spliced isoforms. Additionally, provide the .clstr of CD-HIT, the .tsv
-    output of BINge, or the Corset results-clusters.txt that you've run beforehand on the 
-    isoform transcripts for that same genome. This script will then assess how well the 
-    clusterer was able to re-discover the gene groupings.
-    
-    Note: you must specify which program generaed the clustering output file. The Corset file format
-    is a TSV without header with two columns; the first contains sequence IDs, and the second contains
-    the cluster labels. This can be hackily coopted if needed.
-    """
-    p = argparse.ArgumentParser(description=usage)
+def add_shared_arguments(p):
+    "Adds the arguments that are needed by any script which evaluates a clustering result against a GFF3"
     # Required
     p.add_argument("-g", dest="gff3File",
                    required=True,
@@ -584,15 +601,6 @@ def main():
                    FASTA file to have IDs like 'XM_009121514.3' but the GFF3 would index that
                    as 'rna-XM_009121514.3'. So you would specify 'rna-' here to address that.""",
                    default="")
-    p.add_argument("--beTolerant", dest="beTolerant",
-                   required=False,
-                   action="store_true",
-                   help="""Optionally, if you are finding that this script errors out when 
-                   comparing the number of sequences in your GFF3 to your cluster file, you
-                   can provide this flag to prevent the error and make this program tolerant
-                   to differences between the GFF3 and cluster file. You should only do this
-                   if you find that the errors are not significant!""",
-                   default=False)
     p.add_argument("--noMRNA", dest="noMRNA",
                    required=False,
                    action="store_true",
@@ -615,6 +623,32 @@ def main():
                    column e.g., 'annotations1'. This is only needed if several of your input
                    files contain the same sequence IDs.""",
                    default=None)
+
+## Main
+def main():
+    # User input
+    usage = """%(prog)s can be used to test CD-HIT's, BINge's, or Corset's clustering on an existing 
+    genome annotation. Provide a GFF3 file for a species with a high-quality annotation inclusive
+    of alternatively spliced isoforms. Additionally, provide the .clstr of CD-HIT, the .tsv
+    output of BINge, or the Corset results-clusters.txt that you've run beforehand on the 
+    isoform transcripts for that same genome. This script will then assess how well the 
+    clusterer was able to re-discover the gene groupings.
+    
+    Note: you must specify which program generaed the clustering output file. The Corset file format
+    is a TSV without header with two columns; the first contains sequence IDs, and the second contains
+    the cluster labels. This can be hackily coopted if needed.
+    """
+    p = argparse.ArgumentParser(description=usage)
+    add_shared_arguments(p)
+    p.add_argument("--beTolerant", dest="beTolerant",
+                   required=False,
+                   action="store_true",
+                   help="""Optionally, if you are finding that this script errors out when 
+                   comparing the number of sequences in your GFF3 to your cluster file, you
+                   can provide this flag to prevent the error and make this program tolerant
+                   to differences between the GFF3 and cluster file. You should only do this
+                   if you find that the errors are not significant!""",
+                   default=False)
     
     args = p.parse_args()
     validate_args(args)
@@ -626,24 +660,7 @@ def main():
     
     # Parse the cluster file to get our test labels
     "Any sequences that aren't in our trueDict are dropped, as we need the same sequences for comparison"
-    if args.clusterer == "binge":
-        testDict, numDropped = parse_binge_clusters(args.clusterFile, trueDict, args.sequenceFile, args.seqPrefix)
-    else:
-        if args.clusterer == "cdhit":
-            clusterDict = CDHIT.parse_clstr_file(args.clusterFile)
-        elif args.clusterer == "corset":
-            clusterDict = parse_corset_clusters(args.clusterFile)
-        elif args.clusterer == "mmseqs":
-            clusterDict = parse_mmseqs_clusters(args.clusterFile)
-        elif args.clusterer == "orthofinder":
-            clusterDict = parse_orthofinder_clusters(args.clusterFile, args.orthofinderName)
-        elif args.clusterer == "sonicparanoid":
-            clusterDict = parse_sonicparanoid_clusters(args.clusterFile, args.orthofinderName)
-        elif args.clusterer == "pantools":
-            clusterDict = parse_pantools_clusters(args.clusterFile)
-        else:
-            raise NotImplementedError()
-        testDict, numDropped = flip_clusters(clusterDict, trueDict, args.seqPrefix)
+    testDict, numDropped = parse_clusters(args, trueDict)
     print(f"Dropped {numDropped} sequences from the cluster file as they have no match in the GFF3")
     
     # Ensure that things are okay, exiting if they are not
