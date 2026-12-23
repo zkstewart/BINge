@@ -164,6 +164,30 @@ class GmapBinProcess(ReturningProcess):
         return q1 - (GmapBinProcess.OUTLIER_IQR_MULTIPLIER * iqr)
     
     @staticmethod
+    def get_join_cutoff(identitiesPerFile):
+        '''
+        Learns how similar a sequence should be to a placed sequence to be considered the same
+        gene, for use with sequences that could not be placed in any genome.
+        
+        Sequences align near-perfectly to the genome they come from, which says nothing about how
+        much genes differ between species. Hence, only files that were aligned to a different
+        genome are considered, if there are any.
+        
+        Parameters:
+            identitiesPerFile -- a list with one list of floats per alignment file, giving the
+                                 identity of each sequence's best placement.
+        Returns:
+            cutoff -- a float of the lowest identity which is normal for these sequences.
+        '''
+        differentGenome = []
+        for identities in identitiesPerFile:
+            if len(identities) > 0:
+                median = sorted(identities)[len(identities) // 2]
+                if median + GmapBinProcess.ROUNDING_TOLERANCE < GmapBinProcess.NEAR_PERFECT_IDENTITY:
+                    differentGenome.extend(identities)
+        return GmapBinProcess.get_identity_cutoff(differentGenome if differentGenome != [] else [100.0])
+    
+    @staticmethod
     def bin_placement(dataDict, binCollection, queryPrefix):
         '''
         Adds each exon of an alignment into the bin collection.
@@ -191,6 +215,7 @@ class GmapBinProcess(ReturningProcess):
         seqLenDict = load_sequence_length_index(indexFileName)
         
         # Iterate through GMAP files
+        identitiesPerFile = []
         for queryPrefix, gmapFile in gmapFiles:
             # Find the location(s) where each sequence belongs
             "Alignments for each sequence are guaranteed to be together, but not ordered by quality"
@@ -200,6 +225,7 @@ class GmapBinProcess(ReturningProcess):
                 if thisPlacements != []:
                     placements.extend(thisPlacements)
                     bestIdentities.append(thisPlacements[0]["identity"])
+            identitiesPerFile.append(bestIdentities)
             
             # Bin placements that aren't of unusually low identity
             identityCutoff = GmapBinProcess.get_identity_cutoff(bestIdentities)
@@ -207,7 +233,7 @@ class GmapBinProcess(ReturningProcess):
                 if dataDict["identity"] >= identityCutoff:
                     GmapBinProcess.bin_placement(dataDict, binCollection, queryPrefix)
         
-        return binCollection
+        return binCollection, identitiesPerFile
 
 def add_bin_to_collection(binCollection, binOverlap, newBin):
     '''
@@ -342,6 +368,8 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
     Returns:
         collectionList -- a list of BinCollections, each BinCollection containing
                           Bins populated with GMAP alignments.
+        identitiesPerFile -- a list with one list of floats per GMAP file, giving the
+                             identity of each sequence's best placement.
     '''
     # Establish lists for feeding data into threads
     threadData = []
@@ -370,7 +398,7 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
         threadData.append([thisGmapFiles, thisBinCollection, thisGenomeIndex])
     
     # Start up threads
-    collectionList = []
+    collectionList, identitiesPerFile = [], []
     for i in range(0, len(threadData), threads): # only process n (threads) collections at a time
         processing = []
         for x in range(threads): # begin processing n collections
@@ -384,10 +412,12 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
         
         # Wait on processes to end
         for populateWorkerThread in processing:
-            binCollection = populateWorkerThread.get_result()
+            result = populateWorkerThread.get_result()
             populateWorkerThread.join()
             populateWorkerThread.check_errors()
             
+            binCollection, identities = result
             collectionList.append(binCollection)
+            identitiesPerFile.extend(identities)
         
-    return collectionList
+    return collectionList, identitiesPerFile

@@ -3,10 +3,7 @@
 
 # Utility program to evaluate a clustering solution of
 # a reference genome against the selfsame reference genome.
-# It is intended to allow for the tuning of CD-HIT parameters
-# prior to clustering of unbinned sequences. However, it is
-# equally useful for merely assessing a clustering solution
-# from BINge as well, which makes it useful for program benchmarking.
+# It is intended for benchmarking BINge and other programs.
 
 import os, argparse, sys, gzip
 import numpy as np
@@ -551,24 +548,12 @@ def print_scores(scores):
 ## Main
 def main():
     # User input
-    usage = """%(prog)s is a utility program intended for two primary purposes.
-    
-    Firstly, it can be used to test CD-HIT's, BINge's, or Corset's clustering on an existing 
+    usage = """%(prog)s can be used to test CD-HIT's, BINge's, or Corset's clustering on an existing 
     genome annotation. Provide a GFF3 file for a species with a high-quality annotation inclusive
     of alternatively spliced isoforms. Additionally, provide the .clstr of CD-HIT, the .tsv
     output of BINge, or the Corset results-clusters.txt that you've run beforehand on the 
     isoform transcripts for that same genome. This script will then assess how well the 
     clusterer was able to re-discover the gene groupings.
-    
-    Secondly, it can be used to fine-tune CD-HIT's parameters prior to BINge's clustering.
-    Specifically, the final step of BINge clustering can use CD-HIT to cluster any
-    unbinned sequences de novo, without using the genome. Having CD-HIT correctly tuned
-    to render good results is important for the reliability of its results.
-    
-    Note that (for the second purpose) the identity value may be difficult to assess when
-    performing multi-subspecies clustering as that will necessitate a lower identity threshold
-    than what would provide optimal results when clustering same species genes. But the remaining
-    parameters should hold true.
     
     Note: you must specify which program generaed the clustering output file. The Corset file format
     is a TSV without header with two columns; the first contains sequence IDs, and the second contains

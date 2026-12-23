@@ -15,6 +15,7 @@ from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
 from modules.bin_handling import GmapBinProcess, CollectionSeedProcess, \
     find_overlapping_bins, add_bin_to_collection
+from modules.clustering import join_unbinned_clusters
 from modules.gmap_handling import GMAP
 from modules.gff3fasta import FASTA
 from modules.minimap2 import Minimap2
@@ -24,6 +25,7 @@ from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
 from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
     check_for_duplicates, check_for_seqid_consistency, _set_aligner
+from BINge import get_parameters_hash
 from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
 from tests.evaluate_vertebrates_clustering import parse_orthologs
 
@@ -139,7 +141,7 @@ def populate_bin_collections(collectionList, gmapFiles, threads=1):
         
         # Gather results
         for populateWorkerThread in processing:
-            binCollection = populateWorkerThread.get_result()
+            binCollection, _ = populateWorkerThread.get_result()
             populateWorkerThread.join()
             populateWorkerThread.check_errors()
             collectionList.append(binCollection)
@@ -2285,7 +2287,7 @@ class TestGmapBinProcess(unittest.TestCase):
         processor = GmapBinProcess(gff3Files, binCollection, indexFile)
         #gmapFiles, binCollection, indexFileName = gff3Files, binCollection, indexFile
         processor.start()
-        resultCollection = processor.get_result()
+        resultCollection, identitiesPerFile = processor.get_result()
         processor.join()
         processor.check_errors()
         
@@ -2306,7 +2308,7 @@ class TestGmapBinProcess(unittest.TestCase):
         # Act
         processor = GmapBinProcess(gmapFiles, binCollection, indexFile)
         processor.start()
-        resultCollection = processor.get_result()
+        resultCollection, identitiesPerFile = processor.get_result()
         processor.join()
         processor.check_errors()
 
@@ -2383,11 +2385,70 @@ class TestPlacementSelection(unittest.TestCase):
                               f"chr1\tx\texon\t{start}\t{start+999}\t.\t+\t.\tID=e{i};Name=seq{i}\n")
         
         # Act
-        binCollection = GmapBinProcess().task([["transcriptome1", gmapFile]], BinCollection(), indexFile)
+        binCollection, identitiesPerFile = GmapBinProcess().task([["transcriptome1", gmapFile]], BinCollection(), indexFile)
         
         # Assert
         binned = { seqID for bin in binCollection for prefix, seqID in bin.data.ids }
         self.assertEqual(binned, { f"seq{i}" for i in range(19) }, "Only seq19 should be left out")
+        self.assertEqual(identitiesPerFile, [[99.0] * 19 + [90.0]], "Should report identities for every sequence")
+    
+    def test_join_cutoff(self):
+        ownGenome, otherGenome = [100.0] * 100, [90.0, 92.0, 94.0, 96.0]
+        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, otherGenome, []]), 80.0,
+                         "Should ignore sequences aligned to their own genome") # Q1 = 92, Q3 = 96
+        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, ownGenome]), 98.5, "Should be strict without other genomes")
+        self.assertEqual(GmapBinProcess.get_join_cutoff([]), 98.5)
+
+class TestJoinUnbinned(unittest.TestCase):
+    @staticmethod
+    def _mutate(seq, every):
+        "Substitutes one in this many bases"
+        return "".join( "ACGT"[("ACGT".index(b) + 1) % 4] if i % every == every - 1 else b for i, b in enumerate(seq) )
+    
+    def _join(self, sequences, unbinned, binned, minIdentity):
+        mmseqs = shutil.which("mmseqs")
+        if mmseqs == None:
+            self.skipTest("MMseqs2 is not installed")
+        cleanup_working_directory()
+        for prefix, seqs in sequences.items():
+            with open(os.path.join(workDir, f"{prefix}.cds"), "w") as fileOut:
+                fileOut.write("".join( f">{seqID}\n{seq}\n" for seqID, seq in seqs.items() ))
+        records = FastaCollection([ os.path.join(workDir, f"{prefix}.cds") for prefix in sequences ])
+        before = set(os.listdir(workDir))
+        result = join_unbinned_clusters(unbinned, binned, records, minIdentity, os.path.dirname(mmseqs), 1,
+                                        os.path.join(workDir, "mmseqs_tmp"), workDir)
+        self.assertEqual(set(os.listdir(workDir)) - before, {"mmseqs_tmp"}, "Temporary files should be cleaned up")
+        return result
+    
+    def test_join_unbinned_clusters(self):
+        # Arrange
+        random.seed(1)
+        gene1, gene2, gene3 = ( "".join(random.choices("ACGT", k=900)) for _ in range(3) )
+        relative, distant = self._mutate(gene1, 20), self._mutate(gene2, 10) # 95% and 90% identity
+        sequences = {
+            "annotations1": {"g1": gene1, "g1_short": gene1[:300], "g2": gene2},
+            "transcriptome1": {"relative": relative, "relative_b": relative[:600], "distant": distant, "novel": gene3,
+                               "fusion": gene1[:300] + gene3} # only 25% of this matches
+        }
+        binned = {4: {("annotations1", "g1"), ("annotations1", "g1_short")}, 7: {("annotations1", "g2")}}
+        t = lambda *ids: [ ("transcriptome1", x) for x in ids ]
+        unbinned = {0: t("relative", "relative_b"), 1: t("distant"), 2: t("novel"), 3: t("fusion")}
+        
+        # Act & Assert
+        self.assertEqual(self._join(sequences, unbinned, binned, 93.0), {0: 4})
+        self.assertEqual(self._join(sequences, unbinned, binned, 85.0), {0: 4, 1: 7})
+        self.assertEqual(self._join(sequences, {0: t("relative", "distant", "novel")}, binned, 85.0), {},
+                         "Should need at least half of the sequences to agree")
+        self.assertEqual(self._join(sequences, {0: t("relative", "novel")}, binned, 85.0), {0: 4})
+    
+    def test_nothing_to_join(self):
+        self.assertEqual(join_unbinned_clusters({}, {0: {("a", "b")}}, None, 90.0, None, 1, None, None), {})
+        self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, None, 90.0, None, 1, None, None), {})
+    
+    def test_identity_is_deprecated(self):
+        "Commands from previous versions should still work, but give the same result regardless of --identity"
+        self.assertEqual(get_parameters_hash(SimpleNamespace(identity=0.85, clusterVoteThreshold=0.66)),
+                         get_parameters_hash(SimpleNamespace(identity=None, clusterVoteThreshold=0.66)))
 
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):
