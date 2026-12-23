@@ -235,13 +235,16 @@ class BINge_Results:
         '''
         return { k+self._highestBinnedNumber+1:v for k,v in unbinnedClusterDict.items() }
     
-    def parse(self, bingeFile):
+    def parse(self, bingeFile, allowLegacy=False):
         '''
         Reads in the output file of BINge as a dictionary assocating clusters to their
         sequence members.
         
         Parameters:
             bingeFile -- a string pointing to the location of a BINge cluster output file.
+            allowLegacy -- (OPTIONAL) a boolean indicating whether files from older versions of BINge
+                           which lack the 'sequence_file' column should raise an error (False)
+                           or be parsed with None used as the prefix of every sequence (True).
         Sets:
             self.binned / self.unbinned -- a dictionary with structure like:
                         {
@@ -254,6 +257,7 @@ class BINge_Results:
         self.unbinned = {}
         firstCommented = True
         firstUncommented = True
+        isLegacy = False
         with open(bingeFile, "r") as fileIn:
             for line in fileIn:
                 l = line.rstrip("\r\n\t ")
@@ -278,17 +282,19 @@ class BINge_Results:
                     
                     # Handle column labels
                     if firstUncommented:
-                        if sl == BINge_Results.LEGACY_HEADER:
+                        isLegacy = sl == BINge_Results.LEGACY_HEADER
+                        if isLegacy and not allowLegacy:
                             raise ValueError(f"'{bingeFile}' was produced by an older version of BINge which " +
                                              "lacks the 'sequence_file' column; re-run BINge 'cluster' to " +
                                              "generate a compatible file.")
-                        assert sl == BINge_Results.HEADER, \
+                        assert isLegacy or sl == BINge_Results.HEADER, \
                             ("BINge file is expected to have a specific header line on the first uncommented line! " +
                             "Your file is hence not recognised as a valid BINge cluster file.")
                         firstUncommented = False
                     # Handle all subsequent information-containing lines
                     else:
-                        clustNum, seqID, clusterType, prefix = int(sl[0]), sl[1], sl[2], sl[3]
+                        clustNum, seqID, clusterType = int(sl[0]), sl[1], sl[2]
+                        prefix = None if isLegacy else sl[3]
                         seqKey = (prefix, seqID)
 
                         if clusterType == "binned":

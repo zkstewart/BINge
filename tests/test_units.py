@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 
-import os, sys, shutil, subprocess, unittest
+import os, sys, gzip, pickle, random, shutil, subprocess, unittest
 import networkx as nx
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from modules.bins import BinCollection, Bin, BinBundle
-from modules.gff3 import GmapGFF3, GFF3Graph
+from modules.gff3 import GmapGFF3, GFF3Graph, DuplicateFeatureError
 from modules.gff3tofasta import gff3_to_fasta
+from modules.external import run_program, ExternalProgramError
 from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
 from modules.bin_handling import GmapBinProcess, CollectionSeedProcess, \
     find_overlapping_bins, add_bin_to_collection
+from modules.clustering import join_unbinned_clusters
 from modules.gmap_handling import GMAP
+from modules.gff3fasta import FASTA
+from modules.minimap2 import Minimap2
 from modules.parsing import BINge_Results, load_sequence_length_index
 from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
 from modules.locations import Locations
 from modules.validation import validate_fasta, validate_gff3, \
-    check_for_duplicates, check_for_seqid_consistency
+    check_for_duplicates, check_for_seqid_consistency, _set_aligner
+from BINge import get_parameters_hash
+from utilities.evaluate_clustering import parse_binge_clusters, parse_gff3_gene_clusters, score_clusters
+from tests.evaluate_vertebrates_clustering import parse_orthologs
 
 # Specify data locations
 baseDir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -133,7 +141,7 @@ def populate_bin_collections(collectionList, gmapFiles, threads=1):
         
         # Gather results
         for populateWorkerThread in processing:
-            binCollection = populateWorkerThread.get_result()
+            binCollection, _ = populateWorkerThread.get_result()
             populateWorkerThread.join()
             populateWorkerThread.check_errors()
             collectionList.append(binCollection)
@@ -294,6 +302,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--threads", str(threads)
@@ -321,6 +330,37 @@ class TestMain(unittest.TestCase):
         self.assertTrue(os.path.isfile(clusterFile + ".ok"),
                         f"Expected '{clusterFile}' to have an .ok file")
     
+    def test_minimap2(self):
+        'BINge should default to minimap2 without needing GMAP, and prevent different aligners being mixed'
+        if shutil.which("minimap2") == None:
+            self.skipTest("minimap2 is not in the PATH variable")
+        
+        # Arrange
+        cleanup_working_directory()
+        locations = Locations(workDir)
+        i_gff1, i_fasta1, _, _, _, _, _, _, _, _, _ = obtain_input_args1()
+        cmd = [
+            PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "-d", workDir, "-i", f"{i_gff1},{i_fasta1}"
+        ]
+        
+        # Init act & assert
+        returncode, stdout, stderr = run_subprocess(cmd)
+        self.assertTrue(stderr == "", f"'init' has stderr output: {stderr}")
+        self.assertTrue(os.path.isfile(os.path.join(locations.mappingDir, "genome1_to_genome1_minimap2.gff3.ok")))
+        self.assertFalse(os.path.exists(os.path.join(locations.genomesDir, "genome1.gmap")), "GMAP should not be used")
+        self.assertEqual(locations.aligner, "minimap2")
+        
+        # Cluster act & assert
+        returncode, stdout, stderr = run_subprocess([PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "cluster", "-d", workDir])
+        clusterFile = os.path.join(locations.analysisDir, locations.runName, locations.clusterFile)
+        self.assertTrue(stderr == "", f"'cluster' has stderr output: {stderr}")
+        self.assertTrue(os.path.isfile(clusterFile + ".ok"), f"Expected '{clusterFile}' to have an .ok file")
+        
+        # Changing aligner act & assert
+        returncode, stdout, stderr = run_subprocess(cmd + ["--aligner", "gmap"])
+        self.assertIn("already contains minimap2 alignments", stderr)
+    
     def test_with_ipair_ig_noix(self):
         # Arrange: obtain variables
         cleanup_working_directory()
@@ -334,6 +374,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--ig", f"{ig_gff2},{ig_fasta2}",
@@ -380,6 +421,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ig", f"{gff5},{fasta5}",
@@ -429,6 +471,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ig", f"{gff5},{fasta5}",
@@ -483,6 +526,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{i_gff1},{i_fasta1}",
             "--ix", ix_mrna, # ix_mrna can't be extracted as the ORF is too short and has no ATG start codon
@@ -508,6 +552,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", mrna6,
@@ -555,6 +600,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -603,6 +649,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", i_fasta1,
             "--ig", f"{ig_gff2},{ig_fasta2}",
@@ -643,6 +690,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ig", f"{gff5},{fasta5}",
@@ -691,6 +739,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ig", f"{gff5},{fasta5}",
@@ -739,6 +788,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ix", mrna6,
@@ -784,6 +834,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", fasta4,
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -830,6 +881,7 @@ class TestMain(unittest.TestCase):
         # Init act
         cmd = [
             PYTHON_EXE, os.path.join(baseDir, "BINge.py"), "initialise",
+            "--aligner", "gmap", # test sequences are too short for minimap2
             "-d", workDir,
             "-i", f"{gff4},{fasta4}",
             "--ix", f"{mrna6},{cds6},{aa6}",
@@ -1826,6 +1878,186 @@ class TestGFF3Graph(unittest.TestCase):
         self.assertEqual(numFeatures, 2, "GMAP GFF3 should contain 2 features")
         self.assertEqual(mrnaIDs, ['genome1.1.mrna1', 'genome1.2.mrna1'],
                          "Should be ['genome1.1', 'genome1.2']")
+    
+    def _write(self, name, lines):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, f"TestGFF3Graph.{name}")
+        with open(tmpFile, "w") as fileOut:
+            for contig, ftype, start, end, strand, attributes in lines:
+                fileOut.write(f"{contig}\ttest\t{ftype}\t{start}\t{end}\t.\t{strand}\t{0 if ftype == 'CDS' else '.'}\t{attributes}\n")
+        return tmpFile
+    
+    def _write_genome(self, sequence):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, "TestGFF3Graph.fasta")
+        with open(tmpFile, "w") as fileOut:
+            fileOut.write(f">chr\n{sequence}\n")
+        return FASTA(tmpFile)
+    
+    def _trans_spliced(self, parts):
+        'Parts are listed as [start, end, strand, partNumber]; lines are in genomic order, unlike the parts'
+        attr = lambda part: f";part={part}" if part != None else ""
+        lines = [["chr", "gene", s, e, x, f"ID=g{attr(p)}"] for s, e, x, p in parts]
+        lines.append(["chr", "mRNA", parts[0][0], parts[0][1], "?", "ID=m;Parent=g"])
+        for ftype in ["exon", "CDS"]:
+            lines += [["chr", ftype, s, e, x, f"ID={ftype}1;Parent=m{attr(p)}"] for s, e, x, p in parts]
+        return lines
+    
+    def test_trans_splicing(self):
+        'Numbered pieces should be joined in order, with each being on its own strand'
+        # Arrange
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        gff3File = self._write("trans.gff3", self._trans_spliced([[1, 3, "+", 3], [7, 9, "-", 1], [13, 15, "?", 2]]))
+        
+        # Act
+        graphObj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
+        
+        # Assert
+        self.assertEqual(graphObj["g"].strand, "?", "Gene with pieces on different strands has no single strand")
+        self.assertEqual((graphObj["g"].start, graphObj["g"].end), (1, 15), "Gene should span all of its pieces")
+        self.assertEqual(len(graphObj["g"].mRNA), 1, "The gene should have one mRNA")
+        for ftype in ["CDS", "exon"]:
+            self.assertEqual(str(graphObj["m"].as_gene_model(genome, ftype)), "CCC" + "ACG" + "AAA")
+        self.assertEqual(len(list(graphObj.binge_iterator())), 1, "Should be available for pre-seeding")
+    
+    def test_trans_splicing_same_strand(self):
+        'Order should be followed even when all pieces are on the same strand'
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        lines = self._trans_spliced([[1, 3, "-", 1], [7, 9, "-", 2]])
+        lines[2][4] = "-"
+        graphObj = GFF3Graph(self._write("trans_same.gff3", lines))
+        self.assertEqual(str(graphObj["m"].as_gene_model(genome, "CDS")), "TTT" + "CCC")
+    
+    def test_trans_splicing_without_order(self):
+        'Without numbering we cannot know the sequence, and hence it should be skipped everywhere'
+        graphObj = GFF3Graph(self._write("trans_unordered.gff3", self._trans_spliced([[1, 3, "+", None], [7, 9, "-", None]])))
+        self.assertTrue(graphObj["m"].isUnresolvable)
+        self.assertEqual(list(graphObj.binge_iterator()), [])
+    
+    def test_circular_contig(self):
+        'Positions past the end of a circular contig should continue from its start'
+        # Arrange
+        genome = self._write_genome("AAACCCGGGT")
+        lines = [["chr", "region", 1, 10, "+", "ID=chr;Is_circular=true"],
+                 ["chr", "mRNA", 8, 15, "+", "ID=m"],
+                 ["chr", "CDS", 8, 12, "+", "ID=c;Parent=m"], ["chr", "CDS", 14, 15, "+", "ID=c;Parent=m"]]
+        
+        # Act & Assert
+        graphObj = GFF3Graph(self._write("circular.gff3", lines), typesToParse=GFF3Graph.BINGE_TYPES)
+        self.assertEqual(str(graphObj["m"].as_gene_model(genome, "CDS")), "GGTAA" + "CC")
+    
+    def test_microbial_cds(self):
+        'Alternative CDS of a gene should not be joined together, unlike the pieces of a single CDS'
+        genome = self._write_genome("AAACCCGGGTTTACGTAC")
+        gene = ["chr", "gene", 1, 18, "+", "ID=g"]
+        for name, cds, expected in [
+            ("alternative start", [[7, 12, "a"], [1, 12, "b"]], [[1, 12]]),
+            ("alternative with slippage", [[1, 12, "a"], [1, 6, "b"], [6, 8, "b"]], [[1, 12]]),
+            ("split CDS", [[1, 3, "a"], [7, 12, "a"]], [[1, 3], [7, 12]]),
+            ("split CDS with slippage", [[1, 6, "a"], [6, 12, "a"]], [[1, 6], [6, 12]]),
+            ("split CDS with unique IDs", [[1, 6, "a"], [6, 12, "b"]], [[1, 6], [6, 12]])
+        ]:
+            with self.subTest(name):
+                # Arrange
+                gff3File = self._write("microbial.gff3", [gene] + [["chr", "CDS", s, e, "+", f"ID={i};Parent=g"] for s, e, i in cds])
+                
+                # Act
+                graphObj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
+                sequence = str(graphObj["g"].as_gene_model(genome, "CDS"))
+                coords = [ [start, end] for *_, cdsCoords in graphObj.binge_iterator(isMicrobial=True) for start, end, _ in cdsCoords ]
+                
+                # Assert
+                self.assertEqual(coords, expected, "Pre-seeding should use the expected CDS")
+                self.assertEqual(sequence, "".join([ "AAACCCGGGTTTACGTAC"[s-1:e] for s, e in expected ]))
+    
+    def test_repeated_ids(self):
+        'Multi-line features are valid, but mistakenly duplicated transcripts are not'
+        # Arrange
+        match = [["chr", "cDNA_match", 1, 5, "+", "ID=x;Target=a"], ["chr", "cDNA_match", 9, 12, "+", "ID=x;Target=a"]]
+        mrna = [["chr", "mRNA", 1, 5, "+", "ID=m"], ["chr", "CDS", 1, 5, "+", "ID=c;Parent=m"]]
+        validFile = self._write("repeated.gff3", match + mrna)
+        invalidFile = self._write("duplicated.gff3", mrna + mrna)
+        
+        # Act & Assert
+        self.assertEqual((GFF3Graph(validFile)["x"].start, GFF3Graph(validFile)["x"].end), (1, 12))
+        self.assertFalse(GFF3Graph(validFile, typesToParse=GFF3Graph.BINGE_TYPES).has_key("x"))
+        with self.assertRaises(DuplicateFeatureError):
+            GFF3Graph(invalidFile)
+    
+    def test_skipped_types(self):
+        'Children of irrelevant features should never be mistaken as belonging to an mRNA, regardless of line order'
+        parent, child = ["chr", "V_gene_segment", 1, 5, "+", "ID=v"], ["chr", "CDS", 1, 5, "+", "ID=c;Parent=v"]
+        mrna = [["chr", "mRNA", 1, 5, "+", "ID=m"], ["chr", "CDS", 1, 5, "+", "ID=d;Parent=m"]]
+        for lines in [[parent, child], [child, parent]]:
+            graphObj = GFF3Graph(self._write("skipped.gff3", lines + mrna), typesToParse=GFF3Graph.BINGE_TYPES)
+            self.assertEqual(graphObj.ftypes["mRNA"], ["m"])
+
+class TestMinimap2(unittest.TestCase):
+    def test_set_aligner(self):
+        'Default should be minimap2, unless there is an indication that GMAP is in use'
+        for previous, specified, gmapDir, expected in [
+            (None, None, None, "minimap2"), (None, "gmap", None, "gmap"), (None, None, "/gmap", "gmap"),
+            ("gmap", None, None, "gmap"), ("minimap2", None, "/gmap", "minimap2"),
+            ("gmap", "minimap2", None, None), ("minimap2", "gmap", None, None)
+        ]:
+            with self.subTest(previous=previous, specified=specified, gmapDir=gmapDir):
+                args = SimpleNamespace(aligner=specified, gmapDir=gmapDir, workingDirectory="test")
+                locations = SimpleNamespace(aligner=previous)
+                if expected == None:
+                    with self.assertRaises(ValueError):
+                        _set_aligner(args, locations)
+                else:
+                    _set_aligner(args, locations)
+                    self.assertEqual(args.aligner, expected)
+    
+    def test_parse_paf_line(self):
+        'Alignment details should be on the same basis as those of GMAP'
+        paf = "s1\t200\t10\t198\t-\tchr\t1000\t99\t393\t180\t192\t60\ttp:A:P\tcg:Z:90M2I10M4D50M100N36M"
+        result = Minimap2.parse_paf_line(paf)
+        self.assertEqual(result["exons"], [[100, 253], [354, 389]])
+        self.assertEqual((result["coverage"], result["identity"], result["indels"]), (94.0, 93.8, 6))
+        self.assertEqual((result["Name"], result["contig"], result["strand"]), ("s1", "chr", "-"))
+    
+    def test_align(self):
+        'A spliced sequence should align across its intron'
+        # Arrange
+        minimap2 = shutil.which("minimap2")
+        if minimap2 == None:
+            self.skipTest("minimap2 is not in the PATH variable")
+        os.makedirs(workDir, exist_ok=True)
+        random.seed(0)
+        flank1, exon1, intron, exon2, flank2 = [ "".join(random.choices("ACGT", k=n)) for n in [1000, 300, 400, 250, 1000] ]
+        genomeFile, queryFile, outputFile = [ os.path.join(workDir, f"TestMinimap2.align.{x}") for x in ["genome", "cds", "gff3"] ]
+        with open(genomeFile, "w") as fileOut:
+            fileOut.write(f">chr\n{flank1}{exon1}GT{intron}AG{exon2}{flank2}\n")
+        with open(queryFile, "w") as fileOut:
+            fileOut.write(f">s1\n{exon1}{exon2}\n")
+        
+        # Act
+        Minimap2(queryFile, genomeFile, os.path.dirname(minimap2)).align(outputFile)
+        results = list(GmapGFF3(outputFile))
+        
+        # Assert
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["exons"], [[1001, 1300], [1705, 1954]])
+        self.assertEqual((results[0]["coverage"], results[0]["identity"], results[0]["indels"]), (100.0, 100.0, 0))
+        self.assertFalse(os.path.exists(outputFile + ".paf.tmp"), "Temporary file should be cleaned up")
+    
+    def test_gff3_roundtrip(self):
+        'BINge should read back the same details that we wrote'
+        # Arrange
+        os.makedirs(workDir, exist_ok=True)
+        pafFile, gff3File = [ os.path.join(workDir, f"TestMinimap2.{x}") for x in ["paf", "gff3"] ]
+        paf = "s=1\t100\t0\t100\t+\tchr\t1000\t9\t159\t100\t100\t60\ttp:A:P\tcg:Z:60M50N40M\n"
+        with open(pafFile, "w") as fileOut:
+            fileOut.write(paf + paf.replace("s=1", "s2"))
+        
+        # Act
+        Minimap2.paf_to_gff3(pafFile, gff3File)
+        results = list(GmapGFF3(gff3File))
+        
+        # Assert
+        self.assertEqual(results, [Minimap2.parse_paf_line(paf), Minimap2.parse_paf_line(paf.replace("s=1", "s2"))])
 
 class TestNovelPopulate(unittest.TestCase):
     def test_populate_reject_novel(self):
@@ -2055,7 +2287,7 @@ class TestGmapBinProcess(unittest.TestCase):
         processor = GmapBinProcess(gff3Files, binCollection, indexFile)
         #gmapFiles, binCollection, indexFileName = gff3Files, binCollection, indexFile
         processor.start()
-        resultCollection = processor.get_result()
+        resultCollection, identitiesPerFile = processor.get_result()
         processor.join()
         processor.check_errors()
         
@@ -2076,7 +2308,7 @@ class TestGmapBinProcess(unittest.TestCase):
         # Act
         processor = GmapBinProcess(gmapFiles, binCollection, indexFile)
         processor.start()
-        resultCollection = processor.get_result()
+        resultCollection, identitiesPerFile = processor.get_result()
         processor.join()
         processor.check_errors()
 
@@ -2088,6 +2320,135 @@ class TestGmapBinProcess(unittest.TestCase):
             self.assertEqual(len(bin.data.ids), 2, "Each bin should contain the same ID from both files")
             self.assertEqual(prefixes, {"annotations1", "transcriptome1"}, "Each bin should have one ID from each file")
             self.assertEqual(len(seqIDs), 1, "Both sequences should share the same sequence ID")
+
+class TestPlacementSelection(unittest.TestCase):
+    LENGTHS = {"chr1": 100000}
+    
+    def _alignment(self, start, coverage=100.0, identity=100.0, indels=0, name="seq1"):
+        return {"contig": "chr1", "start": start, "end": start + 999, "strand": "+", "coverage": coverage,
+                "identity": identity, "indels": indels, "Name": name, "exons": [[start, start + 999]]}
+    
+    def _select(self, *alignments):
+        "Returns the start positions of the alignments that were selected"
+        return [ x["start"] for x in GmapBinProcess.select_placements(list(alignments), self.LENGTHS) ]
+    
+    def test_best_has_most_matching_sequence(self):
+        "Slightly higher coverage should not beat much higher identity"
+        self.assertEqual(self._select(self._alignment(10000, coverage=100.0, identity=92.0),
+                                      self._alignment(20000, coverage=99.0, identity=99.0)), [20000])
+    
+    def test_near_ties_kept_when_best_is_near_perfect(self):
+        self.assertEqual(self._select(self._alignment(10000, identity=99.9), self._alignment(20000),
+                                      self._alignment(30000, identity=99.8), self._alignment(40000, coverage=99.0),
+                                      self._alignment(50000, coverage=98.9)), [20000, 10000, 40000])
+    
+    def test_near_ties_at_identity_limit(self):
+        "99.8 + 0.1 is less than 99.9 with floating point numbers, but should be treated as equal"
+        self.assertEqual(self._select(self._alignment(10000, identity=99.9),
+                                      self._alignment(20000, identity=99.8)), [10000, 20000])
+    
+    def test_near_ties_dropped_when_best_is_imperfect(self):
+        "Exact ties should still be kept"
+        self.assertEqual(self._select(self._alignment(10000, identity=98.5), self._alignment(20000, identity=98.4),
+                                      self._alignment(30000, identity=98.5)), [10000, 30000])
+    
+    def test_no_fallback_to_worse_location(self):
+        "If the best location is unsuitable, the sequence should not be placed somewhere worse"
+        self.assertEqual(self._select(self._alignment(10000, identity=99.0, indels=11),
+                                      self._alignment(20000, identity=95.0)), [])
+    
+    def test_low_coverage_allowed_only_at_contig_edge(self):
+        self.assertEqual(self._select(self._alignment(10000, coverage=90.0)), [])
+        self.assertEqual(self._select(self._alignment(999, coverage=90.0)), [999])
+        self.assertEqual(self._select(self._alignment(98500, coverage=90.0)), [98500])
+    
+    def test_identity_cutoff(self):
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([]), 0)
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([100.0] * 10), 98.5, "Should apply the minimum IQR")
+        self.assertEqual(GmapBinProcess.get_identity_cutoff([99.0, 95.0, 97.0, 98.0]), 91.0,
+                         "Should be Q1 - 3*IQR regardless of input order") # Q1 = 97, Q3 = 99
+    
+    def test_low_identity_outliers_are_not_binned(self):
+        # Arrange
+        cleanup_working_directory()
+        gmapFile = os.path.join(workDir, "TestPlacementSelection.gff3")
+        indexFile = os.path.join(workDir, "TestPlacementSelection.pkl")
+        with open(indexFile, "wb") as fileOut:
+            pickle.dump(self.LENGTHS, fileOut)
+        with open(gmapFile, "w") as fileOut:
+            fileOut.write("##gff-version 3\n")
+            for i in range(20):
+                start, identity = 2000 * (i + 1), 90.0 if i == 19 else 99.0
+                fileOut.write(f"chr1\tx\tgene\t{start}\t{start+999}\t.\t+\t.\tID=p{i};Name=seq{i}\n" +
+                              f"chr1\tx\tmRNA\t{start}\t{start+999}\t.\t+\t.\tID=m{i};Name=seq{i};" +
+                              f"coverage=100.0;identity={identity};indels=0\n" +
+                              f"chr1\tx\texon\t{start}\t{start+999}\t.\t+\t.\tID=e{i};Name=seq{i}\n")
+        
+        # Act
+        binCollection, identitiesPerFile = GmapBinProcess().task([["transcriptome1", gmapFile]], BinCollection(), indexFile)
+        
+        # Assert
+        binned = { seqID for bin in binCollection for prefix, seqID in bin.data.ids }
+        self.assertEqual(binned, { f"seq{i}" for i in range(19) }, "Only seq19 should be left out")
+        self.assertEqual(identitiesPerFile, [[99.0] * 19 + [90.0]], "Should report identities for every sequence")
+    
+    def test_join_cutoff(self):
+        ownGenome, otherGenome = [100.0] * 100, [90.0, 92.0, 94.0, 96.0]
+        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, otherGenome, []]), 80.0,
+                         "Should ignore sequences aligned to their own genome") # Q1 = 92, Q3 = 96
+        self.assertEqual(GmapBinProcess.get_join_cutoff([ownGenome, ownGenome]), 98.5, "Should be strict without other genomes")
+        self.assertEqual(GmapBinProcess.get_join_cutoff([]), 98.5)
+
+class TestJoinUnbinned(unittest.TestCase):
+    @staticmethod
+    def _mutate(seq, every):
+        "Substitutes one in this many bases"
+        return "".join( "ACGT"[("ACGT".index(b) + 1) % 4] if i % every == every - 1 else b for i, b in enumerate(seq) )
+    
+    def _join(self, sequences, unbinned, binned, minIdentity):
+        mmseqs = shutil.which("mmseqs")
+        if mmseqs == None:
+            self.skipTest("MMseqs2 is not installed")
+        cleanup_working_directory()
+        for prefix, seqs in sequences.items():
+            with open(os.path.join(workDir, f"{prefix}.cds"), "w") as fileOut:
+                fileOut.write("".join( f">{seqID}\n{seq}\n" for seqID, seq in seqs.items() ))
+        records = FastaCollection([ os.path.join(workDir, f"{prefix}.cds") for prefix in sequences ])
+        before = set(os.listdir(workDir))
+        result = join_unbinned_clusters(unbinned, binned, records, minIdentity, os.path.dirname(mmseqs), 1,
+                                        os.path.join(workDir, "mmseqs_tmp"), workDir)
+        self.assertEqual(set(os.listdir(workDir)) - before, {"mmseqs_tmp"}, "Temporary files should be cleaned up")
+        return result
+    
+    def test_join_unbinned_clusters(self):
+        # Arrange
+        random.seed(1)
+        gene1, gene2, gene3 = ( "".join(random.choices("ACGT", k=900)) for _ in range(3) )
+        relative, distant = self._mutate(gene1, 20), self._mutate(gene2, 10) # 95% and 90% identity
+        sequences = {
+            "annotations1": {"g1": gene1, "g1_short": gene1[:300], "g2": gene2},
+            "transcriptome1": {"relative": relative, "relative_b": relative[:600], "distant": distant, "novel": gene3,
+                               "fusion": gene1[:300] + gene3} # only 25% of this matches
+        }
+        binned = {4: {("annotations1", "g1"), ("annotations1", "g1_short")}, 7: {("annotations1", "g2")}}
+        t = lambda *ids: [ ("transcriptome1", x) for x in ids ]
+        unbinned = {0: t("relative", "relative_b"), 1: t("distant"), 2: t("novel"), 3: t("fusion")}
+        
+        # Act & Assert
+        self.assertEqual(self._join(sequences, unbinned, binned, 93.0), {0: 4})
+        self.assertEqual(self._join(sequences, unbinned, binned, 85.0), {0: 4, 1: 7})
+        self.assertEqual(self._join(sequences, {0: t("relative", "distant", "novel")}, binned, 85.0), {},
+                         "Should need at least half of the sequences to agree")
+        self.assertEqual(self._join(sequences, {0: t("relative", "novel")}, binned, 85.0), {0: 4})
+    
+    def test_nothing_to_join(self):
+        self.assertEqual(join_unbinned_clusters({}, {0: {("a", "b")}}, None, 90.0, None, 1, None, None), {})
+        self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, None, 90.0, None, 1, None, None), {})
+    
+    def test_identity_is_deprecated(self):
+        "Commands from previous versions should still work, but give the same result regardless of --identity"
+        self.assertEqual(get_parameters_hash(SimpleNamespace(identity=0.85, clusterVoteThreshold=0.66)),
+                         get_parameters_hash(SimpleNamespace(identity=None, clusterVoteThreshold=0.66)))
 
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):
@@ -2280,6 +2641,150 @@ class TestSequenceKeys(unittest.TestCase):
         # Assert
         self.assertEqual(clusters, [[("annotations1", "gene1"), ("annotations2", "gene1")], [("annotations1", "gene2")]],
                          "Both 'gene1' sequences should cluster together, separately from 'gene2'")
+
+class TestEvaluation(unittest.TestCase):
+    HEADER = "#BINge clustering information file\ncluster_num\tsequence_id\tcluster_type"
+    
+    def _write(self, name, text):
+        os.makedirs(workDir, exist_ok=True)
+        tmpFile = os.path.join(workDir, f"TestEvaluation.{name}")
+        with open(tmpFile, "w") as fileOut:
+            fileOut.write(text)
+        return tmpFile
+    
+    def test_binge_formats(self):
+        'Old and new BINge formats should be parsed equivalently'
+        # Arrange
+        rows = ["0\tg1\tbinned", "0\tg2\tbinned", "1\tg3\tunbinned", "2\tother\tunbinned"]
+        oldFile = self._write("old.tsv", "\n".join([self.HEADER] + rows))
+        newFile = self._write("new.tsv", "\n".join([self.HEADER + "\tsequence_file"] +
+                                                  [ f"{row}\tannotations1" for row in rows ]))
+        
+        # Act
+        oldResult = parse_binge_clusters(oldFile, {"g1", "g2", "g3"})
+        newResult = parse_binge_clusters(newFile, {"g1", "g2", "g3"})
+        
+        # Assert
+        self.assertEqual(oldResult, ({"g1": 0, "g2": 0, "g3": 1}, 1), "Should find 3 sequences and drop 1")
+        self.assertEqual(oldResult, newResult, "Formats should give the same result")
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(oldFile, {"g1"}, ["annotations1"]) # not possible with the old format
+    
+    def test_binge_shared_ids(self):
+        'IDs shared by files should only be an error if their clusters differ'
+        # Arrange
+        tmpFile = self._write("shared.tsv", self.HEADER + "\tsequence_file\n" +
+                              "0\tg1\tbinned\tannotations1\n0\tg1\tbinned\tgenome1\n" +
+                              "1\tg2\tbinned\tannotations1\n2\tg2\tbinned\tgenome1\n")
+        
+        # Act & Assert
+        self.assertEqual(parse_binge_clusters(tmpFile, {"g1"})[0], {"g1": 0})
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(tmpFile, {"g1", "g2"})
+        self.assertEqual(parse_binge_clusters(tmpFile, {"g1", "g2"}, ["genome1"])[0], {"g1": 0, "g2": 2})
+        with self.assertRaises(ValueError):
+            parse_binge_clusters(tmpFile, {"g1", "g2"}, ["genome2"])
+    
+    def test_gff3_gene_clusters(self):
+        'The lightweight GFF3 parser should find the same genes as GFF3Graph, even if misnamed as not gzipped'
+        for name in ["genome1.gff3", "gmap_bad.gff3", "gmap_chimer.gff3"]:
+            # Arrange
+            gff3File = os.path.join(dataDir, name)
+            graphObj = GFF3Graph(gff3File)
+            genes = [ graphObj[geneID] for geneID in graphObj.ftypes["gene"] ]
+            expected = sorted( sorted(m.ID for m in gene.mRNA) for gene in genes if hasattr(gene, "mRNA") )
+            
+            gzFile = self._write(name, "")
+            with open(gff3File, "rb") as fileIn, gzip.open(gzFile, "wb") as fileOut:
+                fileOut.write(fileIn.read())
+            
+            for inputFile in [gff3File, gzFile]:
+                # Act
+                trueDict, numGeneClusters, _ = parse_gff3_gene_clusters(inputFile)
+                clusters = {}
+                for mrnaID, clustNum in trueDict.items():
+                    clusters.setdefault(clustNum, []).append(mrnaID)
+                
+                # Assert
+                self.assertEqual(sorted(map(sorted, clusters.values())), expected)
+                self.assertEqual(numGeneClusters, len(expected))
+    
+    def test_scores_match_sklearn(self):
+        'Scores should be the same as those from scikit-learn'
+        try:
+            from sklearn import metrics
+        except ImportError:
+            self.skipTest("scikit-learn is not installed")
+        
+        random.seed(0)
+        for n, numTrue, numTest in [(10, 3, 4), (500, 200, 150), (500, 5, 300), (2000, 1200, 3), (300, 2, 2)]:
+            # Arrange
+            trueLabels = [ random.randrange(numTrue) for _ in range(n) ]
+            testLabels = [ x if random.random() < 0.7 else random.randrange(numTest) for x in trueLabels ]
+            
+            # Act
+            scores = score_clusters(trueLabels, testLabels)
+            
+            # Assert
+            self.assertAlmostEqual(scores["RI"], metrics.rand_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["ARI"], metrics.adjusted_rand_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["NMI"], metrics.normalized_mutual_info_score(trueLabels, testLabels), places=9)
+            self.assertAlmostEqual(scores["AMI"], metrics.adjusted_mutual_info_score(trueLabels, testLabels), places=9)
+    
+    def test_scores_edge_cases(self):
+        self.assertEqual(set(score_clusters([0, 0, 1], [5, 5, 3]).values()), {1.0}, "Identical clusters are perfect")
+        self.assertEqual(set(score_clusters([0, 1, 2], [2, 1, 0]).values()), {1.0}, "Identical singletons are perfect")
+        self.assertEqual(score_clusters([0, 1, 2], [0, 0, 1])["AMI"], 0.0, "Singleton truth is uninformative")
+        self.assertEqual(score_clusters([0, 0, 0], [0, 0, 1])["AMI"], 0.0, "Single cluster truth is uninformative")
+    
+    def test_parse_orthologs(self):
+        'Genes should be grouped if they are connected by any chain of orthology relationships'
+        # Arrange
+        header = "#tax_id\tGeneID\trelationship\tOther_tax_id\tOther_GeneID\n"
+        pairs = [(1, 10), (1, 20), (30, 20), (2, 11)]
+        tmpFile = self._write("orthologs", header + "".join( f"9606\t{x}\tOrtholog\t7955\t{y}\n" for x, y in pairs ))
+        
+        # Act
+        geneIDs, groups, numGroups = parse_orthologs(tmpFile)
+        groupDict = dict(zip(geneIDs.tolist(), groups.tolist()))
+        
+        # Assert
+        self.assertEqual(numGroups, 2)
+        self.assertEqual(set(groupDict), {1, 2, 10, 11, 20, 30})
+        self.assertEqual(len({ groupDict[x] for x in [1, 10, 20, 30] }), 1)
+        self.assertEqual(groupDict[2], groupDict[11])
+        self.assertNotEqual(groupDict[1], groupDict[2])
+
+class TestExternalPrograms(unittest.TestCase):
+    'External program messages change between versions, so success should be judged by exit code alone'
+    def test_success_with_stderr(self):
+        run_program([sys.executable, "-c", "import sys; print('WARN: unfamiliar message', file=sys.stderr)"], "test")
+    
+    def test_failure_with_reassuring_stderr(self):
+        'A program which fails after saying it is writing its results has still failed'
+        code = "import sys; print('details'); print('writing results to x', file=sys.stderr); sys.exit(3)"
+        with self.assertRaises(ExternalProgramError) as context:
+            run_program([sys.executable, "-c", code], "salmon quant")
+        for text in ["salmon quant", "exit code 3", "details", "writing results to x"]:
+            self.assertIn(text, str(context.exception))
+    
+    def test_stdin_stdout(self):
+        'Files should be passed through a program, including where locations contain spaces'
+        # Arrange
+        os.makedirs(workDir, exist_ok=True)
+        inputFile = os.path.join(workDir, "TestExternalPrograms input.txt")
+        outputFile = os.path.join(workDir, "TestExternalPrograms output.txt")
+        with open(inputFile, "w") as fileOut:
+            fileOut.write("acgt")
+        
+        # Act
+        with open(inputFile, "rb") as fileIn:
+            run_program([sys.executable, "-c", "import sys; print(sys.stdin.read().upper(), end='')"], "test",
+                        stdin=fileIn, stdout=outputFile)
+        
+        # Assert
+        with open(outputFile, "r") as fileIn:
+            self.assertEqual(fileIn.read(), "ACGT")
 
 if __name__ == '__main__':
     unittest.main()

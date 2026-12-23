@@ -1,7 +1,9 @@
-import os, sys, subprocess, platform
+import os, sys
+from pathlib import Path
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from identifiers import key_to_str, str_to_key
+from external import run_program
 
 class Salmon:
     '''
@@ -133,17 +135,7 @@ class Salmon:
             raise Exception("Incorrect number of read files provided")
         
         # Perform salmon search
-        if platform.system() != "Windows":
-            run_salmon = subprocess.Popen(" ".join(cmd), shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        else:
-            run_salmon = subprocess.Popen(cmd, shell = True,
-                                        stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        
-        salmonout, salmonerr = run_salmon.communicate()
-        if ("writing output" not in salmonerr.decode("utf-8")) and ("writing results to" not in salmonerr.decode("utf-8")):
-            raise Exception('salmon searching error text below\n' +
-                            salmonerr.decode("utf-8"))
+        run_program(cmd, "salmon quant")
 
 class Salmon_DB:
     '''
@@ -240,17 +232,7 @@ class Salmon_DB:
         ]
         
         # Run indexing
-        if platform.system() != "Windows":
-            run_index = subprocess.Popen(" ".join(cmd), shell = True,
-                                         stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        else:
-            run_index = subprocess.Popen(cmd, shell = True,
-                                         stdout = subprocess.DEVNULL, stderr = subprocess.PIPE)
-        indexout, indexerr = run_index.communicate()
-        
-        # Raise exception if final part of stderr from successful run isn't found
-        if ("done building index" not in indexerr.decode("utf-8")) and ("index built: " not in indexerr.decode("utf-8")) :
-            raise Exception('salmon indexing error text below\n' + indexerr.decode("utf-8"))
+        run_program(cmd, "salmon index")
 
 class EquivalenceClassCollection():
     def __init__(self):

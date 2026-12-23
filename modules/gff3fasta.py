@@ -79,10 +79,7 @@ class TranslationTable:
         return codons
 
 class Sequence:
-    COMPLEMENT = {"A": "T", "a": "t",
-                  "T": "A", "t": "a",
-                  "C": "G", "c": "g",
-                  "G": "C", "g": "c"}
+    COMPLEMENT = str.maketrans("ATCGatcg", "TAGCtagc")
     '''
     Parameters:
         description -- a string with or without whitespace
@@ -149,7 +146,7 @@ class Sequence:
         is naive to what type of molecule is contains, so you should ensure you
         only run this on nucleotides.
         '''
-        reverseSequence = "".join(Sequence.COMPLEMENT.get(nuc, nuc) for nuc in reversed(self.sequence))
+        reverseSequence = self.sequence.translate(Sequence.COMPLEMENT)[::-1]
         return Sequence(self.description, reverseSequence, self.frame)
     
     def translate(self, tableNum=1):
@@ -170,10 +167,8 @@ class Sequence:
             raise ValueError(f"Translation table '{tableNum}' is not recognised by Biopython as a valid table number")
         
         # Translate the sequence
-        protein = []
-        for i in range(self.frame, len(self.sequence), 3):
-            codon = self.sequence[i:i+3]
-            protein.append(codonTable.get(codon.upper(), "X"))
+        sequence = self.sequence.upper()
+        protein = [ codonTable.get(sequence[i:i+3], "X") for i in range(self.frame, len(sequence), 3) ]
         
         # Return the translation as a new object
         return Sequence(self.description, "".join(protein), self.frame)

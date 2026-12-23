@@ -33,6 +33,32 @@ def _validate_gmap(args):
         if not os.path.isdir(args.gmapDir):
             raise FileNotFoundError(f"Unable to locate the GMAP directory '{args.gmapDir}'")
 
+def _validate_minimap2(args):
+    if args.minimap2Dir == None:
+        minimap2 = shutil.which("minimap2")
+        if minimap2 == None:
+            raise FileNotFoundError("--minimap2Dir wasn't specified, and 'minimap2' is missing from your PATH")
+        args.minimap2Dir = os.path.dirname(minimap2)
+    elif not os.path.isfile(os.path.join(args.minimap2Dir, "minimap2")):
+        raise FileNotFoundError(f"Unable to locate 'minimap2' within the directory '{args.minimap2Dir}'")
+
+def _set_aligner(args, locations):
+    '''
+    Sets the aligner to use if the user has not specified one, and validates that a resumed
+    analysis is using the same aligner. Mixing the alignments of different programs would make
+    clustering results unpredictable, and 'cluster' can resume from a previous run without
+    noticing that the alignments have changed.
+    '''
+    previousAligner = locations.aligner
+    if args.aligner == None:
+        args.aligner = previousAligner if previousAligner != None \
+                       else "gmap" if args.gmapDir != None \
+                       else "minimap2"
+    
+    if previousAligner not in [None, args.aligner]:
+        raise ValueError(f"'{args.workingDirectory}' already contains {previousAligner} alignments, but " +
+                         f"you've specified '--aligner {args.aligner}'; initialise a new directory instead.")
+
 def validate_args(args):
     args.workingDirectory = os.path.abspath(args.workingDirectory)
     if not os.path.exists(args.workingDirectory):
@@ -111,8 +137,12 @@ def validate_init_args(args):
               "this is the standard table for Eukaryotes, not Prokaryotes. Your " + 
               "results may be incorrect.")
     
-    # Validate GMAP location
-    _validate_gmap(args)
+    # Validate aligner choice and location
+    _set_aligner(args, locations)
+    if args.aligner == "minimap2":
+        _validate_minimap2(args)
+    else:
+        _validate_gmap(args)
     
     return locations
 
@@ -123,62 +153,39 @@ def validate_cluster_args(args):
     # Validate numeric BINge parameters
     if args.threads < 1:
         raise ValueError("--threads should be given a value >= 1")
-    if not 0.0 < args.identity <= 1.0:
-        raise ValueError("--identity should be given a value greater than zero, and equal to " + 
-                         "or less than 1")
+    if args.identity != None:
+        print("WARNING: --identity is deprecated and will be ignored; BINge now learns how similar " +
+              "sequences should be from your data.")
     if not 0.0 < args.clusterVoteThreshold <= 1.0:
         raise ValueError("--clusterVoteThreshold should be given a value greater than zero, and equal to " + 
                          "or less than 1")
     
-    # Validate GMAP location
-    _validate_gmap(args)
+    # Validate MMseqs2 parameters
+    ## Validate MMseqs2 location
+    if args.mmseqsDir == None:
+        mmseqs = shutil.which("mmseqs")
+        if mmseqs == None:
+            raise FileNotFoundError("--mmseqsDir wasn't specified, and 'mmseqs' is missing from your PATH")
+        args.mmseqsDir = os.path.dirname(mmseqs)
     
-    # Validate optional MMseqs2 parameters
-    if args.unbinnedClusterer in ["mmseqs-cascade", "mmseqs-linclust"]:
-        # Validate MMseqs2 location (if applicable)
-        if args.mmseqsDir == None:
-            mmseqs = shutil.which("mmseqs")
-            if mmseqs == None:
-                raise FileNotFoundError("--mmseqsDir wasn't specified, and 'mmseqs' is missing from your PATH")
-            args.mmseqsDir = os.path.dirname(mmseqs)
-        
-        # Validate remaining parameters
-        if not os.path.isdir(args.mmseqsDir):
-            raise FileNotFoundError(f"Unable to locate the MMseqs2 directory '{args.mmseqsDir}'")
-        if args.mmseqsEvalue < 0:
-            raise ValueError("--mmseqsEvalue must be greater than or equal to 0")
-        if not 0 <= args.mmseqsCoverage <= 1.0:
-            raise ValueError("--mmseqsCov must be a float in the range 0.0 -> 1.0")
-        "--mode is controlled by argparse choices"
-        
-        # Validate "MMS-CASCADE" parameters
-        if args.mmseqsSensitivity in ["5.7", "7.5"]:
-            args.mmseqsSensitivity = float(args.mmseqsSensitivity)
-        else:
-            args.mmseqsSensitivity = int(args.mmseqsSensitivity)
-        
-        if args.mmseqsSteps < 1:
-            raise ValueError("--mmseqsSteps must be greater than or equal to 1")
+    ## Validate remaining parameters
+    if not os.path.isdir(args.mmseqsDir):
+        raise FileNotFoundError(f"Unable to locate the MMseqs2 directory '{args.mmseqsDir}'")
+    if args.mmseqsEvalue < 0:
+        raise ValueError("--mmseqsEvalue must be greater than or equal to 0")
+    if not 0 <= args.mmseqsCoverage <= 1.0:
+        raise ValueError("--mmseqsCov must be a float in the range 0.0 -> 1.0")
+    "--mode is controlled by argparse choices"
     
-    # Validate optional CD-HIT parameters
-    if args.unbinnedClusterer == "cd-hit":
-        # Validate CD-HIT location (if applicable)
-        if args.cdhitDir == None:
-            cdhitest = shutil.which("cd-hit-est")
-            if cdhitest == None:
-                raise FileNotFoundError("--cdhitDir wasn't specified, and 'cd-hit-est' is missing from your PATH")
-            args.cdhitDir = os.path.dirname(cdhitest)
-        
-        # Validate remaining parameters
-        if not os.path.isdir(args.cdhitDir):
-            raise FileNotFoundError(f"Unable to locate the CD-HIT directory '{args.cdhitDir}'")
-        if not 0.0 <= args.cdhitShortCov <= 1.0:
-            raise ValueError("--cdhitShortCov should be given a value in the range of 0 -> 1 (inclusive)")
-        if not 0.0 <= args.cdhitLongCov <= 1.0:
-            raise ValueError("--cdhitLongCov should be given a value in the range of 0 -> 1 (inclusive)")
-        if not args.cdhitMem >= 100:
-            raise ValueError("--cdhitMem should be given a value at least greater than 100 (megabytes)")
+    ## Validate "MMS-CASCADE" parameters
+    if args.mmseqsSensitivity in ["5.7", "7.5"]:
+        args.mmseqsSensitivity = float(args.mmseqsSensitivity)
+    else:
+        args.mmseqsSensitivity = int(args.mmseqsSensitivity)
     
+    if args.mmseqsSteps < 1:
+        raise ValueError("--mmseqsSteps must be greater than or equal to 1")
+
     return locations
 
 def validate_view_args(args):

@@ -1,9 +1,13 @@
 import os, sys, random, time
+from collections import Counter
 from hashlib import sha256
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from mmseqs import MM_Cascade, MM_Linclust, MM_DB
-from cdhit import CDHIT
+from external import run_program
+
+UNBINNED_IDENTITY = 0.98 # groups isoforms and near-identical copies of a gene, but not much else
+JOIN_COVERAGE = 0.5 # this much of an unbinned sequence must align to a binned one for them to be clustered together
 
 def get_hash_for_input_sequences(inObject, randomHash=True, maxLength=20):
     '''
@@ -74,7 +78,7 @@ def write_unbinned_fasta(unbinnedIDs, transcriptRecords, tmpDir):
     )
     tmpIDs = {}
     with open(tmpFileName, "w") as fileOut:
-        for index, seqKey in enumerate(unbinnedIDs):
+        for index, seqKey in enumerate(sorted(unbinnedIDs)): # sort for consistent results
             tmpID = f"seq{index}"
             tmpIDs[tmpID] = seqKey
 
@@ -85,7 +89,7 @@ def write_unbinned_fasta(unbinnedIDs, transcriptRecords, tmpDir):
 
 def cluster_unbinned_sequences(unbinnedIDs, transcriptRecords, args, tmpDir, bingeTmpDir):
     '''
-    Runs MMSeqs2 or CD-HIT on the unbinned sequences in order to assign them to a cluster.
+    Runs MMseqs2 on the unbinned sequences in order to assign them to a cluster.
     It's not ideal, but the alternative is to exclude these sequences which may
     not be in line with the user's aims. By noting the source of clustering in
     the output file, they can decide if they'd like to exclude these or not.
@@ -107,16 +111,11 @@ def cluster_unbinned_sequences(unbinnedIDs, transcriptRecords, args, tmpDir, bin
     tmpFileName, tmpIDs = write_unbinned_fasta(unbinnedIDs, transcriptRecords, bingeTmpDir)
     
     # Cluster the unbinned transcripts depending on BINge parameters
-    if args.unbinnedClusterer in ["mmseqs-cascade", "mmseqs-linclust"]:
-        resultClusters = mmseqs_clustering(tmpFileName, args.unbinnedClusterer, 
-                                           args.mmseqsDir, tmpDir,
-                                           args.threads, args.mmseqsEvalue, args.identity,
-                                           args.mmseqsCoverage, args.mmseqsMode,
-                                           args.mmseqsSensitivity, args.mmseqsSteps)
-    else:
-        resultClusters = cdhit_clustering(tmpFileName, args.cdhitDir, args.threads,
-                                          args.cdhitMem, args.identity,
-                                          args.cdhitShortCov, args.cdhitLongCov)
+    resultClusters = mmseqs_clustering(tmpFileName, args.unbinnedClusterer, 
+                                       args.mmseqsDir, tmpDir,
+                                       args.threads, args.mmseqsEvalue, UNBINNED_IDENTITY,
+                                       args.mmseqsCoverage, args.mmseqsMode,
+                                       args.mmseqsSensitivity, args.mmseqsSteps)
     
     # Clean up temporary file
     os.unlink(tmpFileName)
@@ -129,6 +128,92 @@ def cluster_unbinned_sequences(unbinnedIDs, transcriptRecords, args, tmpDir, bin
 
     # Return cluster dictionary results
     return resultClusters
+
+def join_unbinned_clusters(unbinnedClusters, binnedClusters, transcriptRecords, minIdentity,
+                           mmseqsDir, threads, tmpDir, bingeTmpDir):
+    '''
+    Finds clusters of unbinned sequences that belong with an existing binned cluster. This
+    occurs when a sequence's gene is missing from the genome(s) or is too different to be placed,
+    but its orthologs or other isoforms were placed successfully.
+    
+    Unbinned clusters are joined as a whole. At least half of the sequences must have their best
+    match with the same binned cluster.
+    
+    Parameters:
+        unbinnedClusters -- a dictionary where keys are integers, and values are lists of
+                            sequence keys, as obtained from cluster_unbinned_sequences().
+        binnedClusters -- a dictionary of the same format (except that values are sets) with
+                          sequences that BINge has binned.
+        transcriptRecords -- a FastaCollection for instant lookup of sequences.
+        minIdentity -- a float in the range 0.0 -> 100.0 with the lowest percentage identity to
+                       consider two sequences as belonging to the same cluster.
+        mmseqsDir -- a string indicating the location where the mmseqs executable is found.
+        threads -- a positive integer for how many threads to use when running MMseqs2.
+        tmpDir -- a string location for where MMseqs2 should write temp files.
+        bingeTmpDir -- a string location for where the main BINge run is happening
+                       and its temporary files should be written.
+    Returns:
+        joinedClusters -- a dictionary linking the keys of unbinnedClusters to the key of the
+                          binnedClusters they belong with; unbinned clusters are not included
+                          if they do not belong with any.
+    '''
+    if len(unbinnedClusters) == 0 or len(binnedClusters) == 0:
+        return {}
+    
+    unbinnedIDs = [ seqKey for seqKeys in unbinnedClusters.values() for seqKey in seqKeys ]
+    queryFile, tmpIDs = write_unbinned_fasta(unbinnedIDs, transcriptRecords, bingeTmpDir)
+    targetFile = f"{queryFile}.binned"
+    searchFile = f"{queryFile}.search"
+    os.makedirs(tmpDir, exist_ok=True)
+    try:
+        # Write the longest sequence that each input file has in each binned cluster
+        with open(targetFile, "w") as fileOut:
+            for clusterNum, seqKeys in binnedClusters.items():
+                longest = {}
+                for seqKey in sorted(seqKeys):
+                    record = transcriptRecords[seqKey]
+                    if seqKey[0] not in longest or len(record) > len(longest[seqKey[0]]):
+                        longest[seqKey[0]] = record
+                for index, record in enumerate(longest.values()):
+                    fileOut.write(f">{clusterNum}_{index}\n{str(record)}\n")
+        
+        # Search for matches
+        cmd = [
+            os.path.join(mmseqsDir, "mmseqs"), "easy-search", queryFile, targetFile, searchFile, tmpDir,
+            "--search-type", "3", "--strand", "1", # sequences are all CDS in their sense orientation
+            "-s", "5.7", "-e", "1e-10", "--max-seqs", "50", "--threads", threads,
+            "--format-output", "query,target,fident,qcov,bits", "--remove-tmp-files", "1"
+        ]
+        print("# MMseqs2 searching for binned relatives of unbinned sequences with: " + " ".join(map(str, cmd)))
+        run_program(cmd, "MMseqs2 search of unbinned sequences")
+        
+        # Get the best match for each sequence
+        bestMatches = {}
+        with open(searchFile, "r") as fileIn:
+            for line in fileIn:
+                query, target, identity, coverage, bitscore = line.rstrip("\r\n").split("\t")
+                match = (float(bitscore), float(identity), float(coverage), int(target.split("_")[0]))
+                seqKey = tmpIDs[query]
+                bestMatches[seqKey] = max(match, bestMatches.get(seqKey, match))
+    finally:
+        for fileName in [queryFile, targetFile, searchFile]:
+            if os.path.exists(fileName):
+                os.unlink(fileName)
+    
+    # Find which clusters should be joined
+    joinedClusters = {}
+    for unbinnedNum, seqKeys in unbinnedClusters.items():
+        votes = Counter()
+        for seqKey in seqKeys:
+            if seqKey in bestMatches:
+                _, identity, coverage, binnedNum = bestMatches[seqKey]
+                if (identity * 100) >= minIdentity and coverage >= JOIN_COVERAGE:
+                    votes[binnedNum] += 1
+        if len(votes) > 0:
+            binnedNum = max(votes, key = lambda x: (votes[x], -x)) # break ties consistently
+            if votes[binnedNum] >= (len(seqKeys) / 2):
+                joinedClusters[unbinnedNum] = binnedNum
+    return joinedClusters
 
 def mmseqs_clustering(fastaFile, algorithm, mmseqsDir, tmpDir, threads, evalue, identity,
                       coverage, mode, sensitivity, steps):
@@ -188,38 +273,3 @@ def mmseqs_clustering(fastaFile, algorithm, mmseqsDir, tmpDir, threads, evalue, 
     
     # Return cluster dictionary results
     return resultClusters
-
-def cdhit_clustering(fastaFile, cdhitDir, threads, mem,
-                     identity, shorterCovPct, longerCovPct, molecule="nucleotide"):
-    '''
-    Runs CD-HIT on the unbinned sequences in order to assign them to a cluster.
-    It's not ideal, but the alternative is to exclude these sequences which may
-    not be in line with the user's aims. By noting the source of clustering in
-    the output file, they can decide if they'd like to exclude these or not.
-    
-    Parameters:
-        fastaFile -- a FASTA file containing nucleotide sequences for clustering.
-        cdhitDir -- a string indicating the location where cd-hit-est is found.
-        threads -- an integer value indicating how many threads to run CD-HIT with.
-        mem -- an integer value indicating how many megabytes of memory to run CD-HIT with.
-        identity -- a float value indicating what identity value to run CD-HIT with.
-        shorterCovPct -- a float value setting the -aS parameter of CD-HIT.
-        longerCovPct -- a float value setting the -aL parameter of CD-HIT.
-        molecule -- a string of "nucleotide" or "protein" indicating what molecule
-                    the FASTA file sequences are.
-    '''
-    assert molecule == "nucleotide" or "protein", \
-        f"{molecule} must be 'nucleotide' or 'protein'!"
-    
-    # Cluster the unbinned transcripts
-    clusterer = CDHIT(fastaFile, molecule, cdhitDir)
-    clusterer.identity = identity
-    clusterer.set_shorter_cov_pct(shorterCovPct)
-    clusterer.set_longer_cov_pct(longerCovPct)
-    clusterer.set_local()
-    clusterer.threads = threads
-    clusterer.mem = mem
-    clusterer.get_cdhit_results(returnFASTA=False, returnClusters=True)
-    
-    # Return cluster dictionary results
-    return clusterer.resultClusters

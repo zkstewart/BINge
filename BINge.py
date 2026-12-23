@@ -18,9 +18,10 @@ from pathlib import Path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from modules.bins import BinBundle
-from modules.bin_handling import generate_bin_collections, populate_bin_collections
+from modules.bin_handling import GmapBinProcess, generate_bin_collections, populate_bin_collections
 from modules.gmap_handling import auto_gmapping
-from modules.clustering import cluster_unbinned_sequences
+from modules.minimap2 import auto_minimapping
+from modules.clustering import cluster_unbinned_sequences, join_unbinned_clusters
 from modules.parsing import BINge_Results
 from modules.validation import validate_args, validate_init_args, \
     validate_cluster_args, validate_view_args, validate_fasta, \
@@ -30,7 +31,7 @@ from modules.setup import TargetGenome, AnnotatedGenome, Transcriptome, \
     inputs_to_json, json_to_inputs
 from _version import __version__
 
-HASHING_PARAMS = ["identity", "clusterVoteThreshold"]
+HASHING_PARAMS = ["clusterVoteThreshold"]
 
 # Define functions
 def setup_working_directory(targetGenomeFiles, annotatedGenomeFiles, txomeFiles, locations):
@@ -183,7 +184,7 @@ def main():
     
     clusterShort = """Quick notes for the use of BINge 'cluster':
     1) Unbinned sequences will be cascade clustered using MMseqs2 by default which is
-    recommended; you can choose Linclust or CD-HIT if desired.
+    recommended; you can choose Linclust if desired.
     2) Many parameters are hidden in this short help format since their defaults are adequate;
     specify --help-long to see information for those options.
     """
@@ -191,18 +192,16 @@ def main():
     clusterLong = """BINge 'cluster' follows on from 'initialise' and performs the clustering
     analysis.
     ###
-    Note 1: BINge requires you to install GMAP and either MMseqs2 or CD-HIT.
+    Note 1: BINge requires you to install minimap2 (or GMAP) and MMseqs2.
     ###
     Note 2: Sequences which do not align against the genome are considered to be "unbinned".
     These will be clustered with MMseqs2 cascaded clustering by default, which is the recommended
-    choice. You can use Linclust (also okay, trades some accuracy for some speed) or CD-HIT
-    (potentially slow and possibly least accurate) if wanted.
+    choice. You can use Linclust (also okay, trades some accuracy for some speed) if wanted.
     ###
-    Note 3: The --identity parameter should be set in the range of 0.92 to 0.98 depending
-    on the evolutionary distance between your input files and the genomes you're aligning
-    against. For same species, use 0.98. For species in the same genus, use 0.95.
-    If you're aligning against a different genus, consider 0.92. This setting is to make sure
-    that MMseqs2 clustering of unbinned sequences occurs optimally.
+    Note 3: After unbinned sequences have been clustered with each other, MMseqs2 is used to find
+    if they belong to a binned cluster. The amount of similarity needed for this is learned from
+    how well your sequences align to the genomes of other species. The --identity parameter of
+    previous versions is no longer needed and will be ignored.
     ###
     Note 4: The --clusterVoteThreshold, based on objective evidence, should be set to 0.5 or
     0.66. Using a lower value will group more sequences together into fewer clusters, and a higher
@@ -212,10 +211,8 @@ def main():
     Note 5: You're seeing the --help-long format of this message, which means you may want to
     configure the way clustering of unbinned sequences works. Behavioural parameters of several
     features can be tuned here, but the defaults are expected to work most of the time.
-    The main exception is CD-HIT's memory utilisation, which probably should be set depending
-    on what you have available if you choose to use CD-HIT. tldr; change these only if you know
-    what you're doing since they have been set to defaults which are likely to be optimal for
-    most use cases.
+    tldr; change these only if you know what you're doing since they have been set to defaults
+    which are likely to be optimal for most use cases.
     """
     
     viewDescription = """BINge 'view' allows you to see the metadata of an analysis directory.
@@ -300,9 +297,21 @@ def main():
                          help="""Optionally, specify how many threads to run when multithreading
                          is available (default=1)""",
                          default=1)
+    iparser.add_argument("--aligner", dest="aligner",
+                         required=False,
+                         choices=["minimap2", "gmap"],
+                         help="""Optionally, specify which program to use for aligning sequences to
+                         each genome; GMAP gives similar clustering results to minimap2, but is much
+                         slower (default='minimap2', or 'gmap' if you specify --gmapDir or are resuming
+                         an analysis that used it)""",
+                         default=None) # set by validate_init_args()
+    iparser.add_argument("--minimap2Dir", dest="minimap2Dir",
+                         required=False,
+                         help="""Optionally, if minimap2 is not discoverable in your PATH,
+                         specify the directory containing the 'minimap2' executable""")
     iparser.add_argument("--gmapDir", dest="gmapDir",
                          required=False,
-                         help="""Optionally, if GMAP is not discoverable in your PATH, specify the
+                         help="""Optionally, if using GMAP and it is not discoverable in your PATH, specify the
                          directory containing the 'gmap' and 'gmap_build' executables""")
     iparser.add_argument("--microbial", dest="isMicrobial",
                          required=False,
@@ -331,24 +340,18 @@ def main():
                          default=1)
     cparser.add_argument("--gmapDir", dest="gmapDir",
                          required=False,
-                         help="""Optionally, if GMAP is not discoverable in your PATH, specify the
-                         directory containing the 'gmap' and 'gmap_build' executables""")
+                         help=argparse.SUPPRESS) # not used by 'cluster', but allowed so existing commands still work
     cparser.add_argument("--clusterer", dest="unbinnedClusterer",
                          required=False,
-                         choices=["mmseqs-cascade", "mmseqs-linclust", "cd-hit"],
+                         choices=["mmseqs-cascade", "mmseqs-linclust"],
                          help="""Optionally, specify which algorithm to use for clustering of unbinned
                          sequences (default='mmseqs-cascade')""",
                          default="mmseqs-cascade")
     cparser.add_argument("--mmseqsDir", dest="mmseqsDir",
                          required=False,
-                         help="""Optionally, if using MMseqs2-based clustering and 'mmseqs' is not
+                         help="""Optionally, if 'mmseqs' is not
                          discoverable in your path, specify the directory containing the
                          mmseqs executable""")
-    cparser.add_argument("--cdhit", dest="cdhitDir",
-                         required=False,
-                         help="""Optionally, if using CD-HIT clustering and 'cd-hit-est' is not
-                         discoverable in your path, specify the directory containing the
-                         cd-hit-est executable""")
     ## Optional (hidden)
     ### General
     cparser.add_argument("--clusterVoteThreshold", dest="clusterVoteThreshold",
@@ -364,10 +367,7 @@ def main():
     cparser.add_argument("--identity", dest="identity",
                          required=False,
                          type=float,
-                         help=hide("""ALL CLUSTERERS: Specify the identity threshold for clustering
-                         (default=0.98); refer to program usage information above for help with
-                         choosing an appropriate value"""),
-                         default=0.98)
+                         help=argparse.SUPPRESS) # deprecated, but allowed so existing commands still work
     cparser.add_argument("--debug", dest="debug",
                          required=False,
                          action="store_true",
@@ -401,26 +401,6 @@ def main():
                          help=hide("""MMSEQS-CASCADE: Specify the number of cascaded clustering steps 
                          (default=3)"""),
                          default=3)
-    ### CD-HIT
-    cparser.add_argument("--cdhitShortCov", dest="cdhitShortCov",
-                         required=False,
-                         type=float,
-                         help=hide("""CDHIT: Specify what -aS parameter to provide
-                         CD-HIT (default=0.4)"""),
-                         default=0.4)
-    cparser.add_argument("--cdhitLongCov", dest="cdhitLongCov",
-                         required=False,
-                         type=float,
-                         help=hide("""CDHIT: Specify what -aL parameter to provide
-                         CD-HIT (default=0.4)"""),
-                         default=0.4)
-    cparser.add_argument("--cdhitMem", dest="cdhitMem",
-                         required=False,
-                         type=int,
-                         help=hide("""CDHIT: Specify how many megabytes of memory to
-                         provide CD-HIT (default=6000)"""),
-                         default=6000)
-    
     # View-subparser arguments
     vparser.add_argument("--analysis", dest="analysisFolder",
                          required=False,
@@ -454,7 +434,7 @@ def imain(args, locations):
         args.targetGenomeFiles, args.inputGff3Files,
         args.inputTxomeFiles, locations)
     
-    # Process all input types prior to GMAP alignment
+    # Process all input types prior to alignment
     futures = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.threads) as executor:
         # Handle -i files
@@ -462,9 +442,10 @@ def imain(args, locations):
             futures.append(
                 executor.submit(targetGenome.extract_sequences, args.isMicrobial, args.translationTable)
             )
-            futures.append(
-                executor.submit(targetGenome.gmap_index, args.gmapDir)
-            )
+            if args.aligner == "gmap":
+                futures.append(
+                    executor.submit(targetGenome.gmap_index, args.gmapDir)
+                )
         # Handle --ig files
         for annotatedGenome in annotatedGenomes:
             futures.append(
@@ -506,9 +487,13 @@ def imain(args, locations):
         if not transcriptome.wasExtracted:
             check_for_seqid_consistency(transcriptome.mrna, transcriptome.cds, transcriptome.aa)
     
-    # Perform GMAP mapping
-    auto_gmapping(targetGenomes, annotatedGenomes, transcriptomes,
-                  locations.mappingDir, args.gmapDir, args.threads)
+    # Align sequences to each genome
+    if args.aligner == "minimap2":
+        auto_minimapping(targetGenomes, annotatedGenomes, transcriptomes,
+                         locations.mappingDir, args.minimap2Dir, args.threads)
+    else:
+        auto_gmapping(targetGenomes, annotatedGenomes, transcriptomes,
+                      locations.mappingDir, args.gmapDir, args.threads)
     
     # Store the argument objects for use during clustering
     inputs_to_json(locations, targetGenomes, annotatedGenomes, transcriptomes, args.isMicrobial)
@@ -552,13 +537,13 @@ def cmain(args, locations):
     # Either load a pickle generated by previous BINge run ...
     if os.path.isfile(pickleFile):
         with open(pickleFile, "rb") as pickleIn:
-            clusterDict, eliminations = pickle.load(pickleIn)
+            pickledData = pickle.load(pickleIn)
 
-        # Older BINge versions stored bare sequence IDs rather than (prefix, seqID) keys
-        storedIDs = [ x for seqKeys in clusterDict.values() for x in seqKeys ] + list(eliminations)
-        if not all(isinstance(x, tuple) for x in storedIDs):
+        # Older BINge versions did not store the identity cutoff
+        if len(pickledData) != 3:
             raise ValueError(f"'{pickleFile}' was generated by an older version of BINge; delete " +
                              "this file and re-run 'cluster' to continue.")
+        clusterDict, eliminations, joinCutoff = pickledData
         if args.debug:
             print("# An existing pickle file will be loaded to resume program operation.")
     
@@ -576,25 +561,27 @@ def cmain(args, locations):
             for index, _cl in enumerate(collectionList):
                 print(f"# Collection #{index+1} contains {len(_cl)} bins")
         
-        # Locate GMAP alignments
+        # Locate GMAP or minimap2 alignments
+        "Bins depend on the order that alignments are added, so sort files for consistent results"
         gmapFiles = [
             os.path.join(locations.mappingDir, f)
-            for f in os.listdir(locations.mappingDir)
+            for f in sorted(os.listdir(locations.mappingDir))
             if f.endswith(".gff3")
         ]
         
-        # Ensure that each GMAP alignment has a corresponding .ok file
+        # Ensure that each alignment has a corresponding .ok file
         for gmapFile in gmapFiles:
             if not os.path.exists(gmapFile + ".ok"):
-                raise FileNotFoundError(f"The GMAP file '{gmapFile}' lacks a .ok flag; rerun initialise " + 
+                raise FileNotFoundError(f"The alignment file '{gmapFile}' lacks a .ok flag; rerun initialise " + 
                                         "before attempting to cluster!")
         
-        # Parse GMAP alignments into our bin collection with multiple threads
-        collectionList = populate_bin_collections(locations.genomesDir,
-                                                  collectionList, gmapFiles,
-                                                  args.threads)
+        # Parse alignments into our bin collection with multiple threads
+        collectionList, identitiesPerFile = populate_bin_collections(locations.genomesDir,
+                                                                     collectionList, gmapFiles,
+                                                                     args.threads)
+        joinCutoff = GmapBinProcess.get_join_cutoff(identitiesPerFile)
         if args.debug:
-            print(f"# Populated collections based on GMAP alignments")
+            print(f"# Populated collections based on alignments")
             for index, _cl in enumerate(collectionList):
                 print(f"# Collection #{index+1} now contains {len(_cl)} bins")
         
@@ -609,7 +596,7 @@ def cmain(args, locations):
         
         # Write pickle file for potential resuming of program
         with open(pickleFile, "wb") as pickleOut:
-            pickle.dump([clusterDict, eliminations], pickleOut)
+            pickle.dump([clusterDict, eliminations, joinCutoff], pickleOut)
     
     # Initialise a BINge_Results object for containing cluster results
     bingeResults = BINge_Results()
@@ -629,6 +616,20 @@ def cmain(args, locations):
     else:
         unbinnedClusterDict = {} # blank to signal an absence of results
     
+    # Join unbinned clusters with the binned cluster they belong to (if any)
+    if len(unbinnedIDs) > 0:
+        joinedClusters = join_unbinned_clusters(unbinnedClusterDict, clusterDict, transcriptRecords,
+                                                joinCutoff, args.mmseqsDir, args.threads,
+                                                locations.tmpDir, runDir)
+        numJoined = 0
+        for unbinnedNum, binnedNum in joinedClusters.items():
+            seqKeys = unbinnedClusterDict.pop(unbinnedNum)
+            clusterDict[binnedNum].update(seqKeys)
+            numJoined += len(seqKeys)
+        print(f"# {numJoined} of {len(unbinnedIDs)} unbinned sequences joined a binned cluster " +
+              f"(using a minimum identity of {joinCutoff:.1f}% as learned from your data)")
+        unbinnedClusterDict = dict(enumerate(unbinnedClusterDict.values())) # keep numbering consecutive
+    
     # Store unbinned clusters in the BINge_results object
     bingeResults.unbinned = bingeResults.update_unbinned_ids(unbinnedClusterDict)
     
@@ -646,6 +647,10 @@ def vmain(args, locations):
     print(f"# Parameters for '{args.runDir}':")
     for key, value in params.items():
         print(f"{key}: {value}")
+    print()
+    
+    aligner = locations.aligner
+    print(f"# Alignment program: {'not run yet' if aligner is None else aligner}")
     print()
     
     # Derive the files used in the analysis

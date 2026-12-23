@@ -3,6 +3,7 @@
 - [Installation](#installation)
 - [How to use BINge](#how-to-use-binge)
   - [Running an analysis](#running-an-analysis)
+  - [Choosing an aligner](#choosing-an-aligner)
   - [Rerunning an analysis](#rerunning-an-analysis)
 - [How to cite](#how-to-cite)
 
@@ -84,11 +85,19 @@ Otherwise, refer to the [BINge wiki](https://github.com/zkstewart/BINge/wiki) fo
 Some short but important details concerning BINge follow below.
 
 ## Running an analysis
-When running BINge, each analysis will be given its own hash code to identify it e.g., `run_379df7a68ec7f39d3f02`. If you are running multiple BINge analyses using the same input files (in other words, you are just tweaking optional clustering parameters like the `--identity` value), you may want to specify which run to use with the `--analysis` parameter. This is not relevant to salmon or BLAST as they use the input sequences themselves which are not subject to any optional parameters.
+When running BINge, each analysis will be given its own hash code to identify it e.g., `run_379df7a68ec7f39d3f02`. If you are running multiple BINge analyses using the same input files (in other words, you are just tweaking optional clustering parameters like the `--clusterVoteThreshold` value), you may want to specify which run to use with the `--analysis` parameter. This is not relevant to salmon or BLAST as they use the input sequences themselves which are not subject to any optional parameters.
 
 However, if you do not specify a `--analysis` value, all BINge functions will default to using the most recently generated results from any prerequisite steps. In practice, if you are running BINge without tweaking any optional parameters during the clustering process, you do not need to think about run identifiers or hash codes. Just use BINge and it will handle that all for you!
 
 If you are not sure what run you want to be using, try using `BINge view --analysis ...` substituting the `...` with the folder/run name of any outputs you are curious about. It will give you a complete overview of what files and parameters pertain to that analysis.
+
+## Choosing an aligner
+As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar clustering results, but minimap2 is many times faster. If you want to reproduce or add to results from an older version of BINge, use GMAP.
+
+Each working directory can only contain the alignments of one program. If you want to try the other aligner, initialise a new directory.
+
+## Sequences that don't align to a genome
+Sequences which can't be placed in any of your genomes are clustered with each other, and BINge will then find if they belong with sequences that were placed. How similar they need to be is learned from your own data. Previous versions had an `--identity` parameter for this; it is no longer needed, and will be ignored if you specify it.
 
 ## Rerunning an analysis
 If you try to rerun a previously completed analysis, you might encounter an error indicating that the output file already exists. BINge does not like to overwrite existing results, so you should move, delete, or rename any results before rerunning something performed previously.

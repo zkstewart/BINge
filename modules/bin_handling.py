@@ -1,4 +1,5 @@
 import os, sys
+from itertools import groupby
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from thread_workers import ReturningProcess
@@ -25,7 +26,7 @@ class CollectionSeedProcess(ReturningProcess):
 
         # Seed bin collection if GFF3 is available
         if gff3File != None:
-            gff3Obj = GFF3Graph(gff3File)
+            gff3Obj = GFF3Graph(gff3File, typesToParse=GFF3Graph.BINGE_TYPES)
 
             for mrnaID, contig, strand, exon, cds in gff3Obj.binge_iterator(isMicrobial):
                 # Create a bin for each exon feature
@@ -54,126 +55,185 @@ class GmapBinProcess(ReturningProcess):
         indexFileName -- a string indicating the location of a pickled dictionary
                          linking sequence IDs (key) to lengths (value).
     '''
+    # Static behavioural parameters (hand tuned based on test data)
+    "These statics are for filtering alignments that are poor quality"
+    OKAY_COVERAGE = 96.5 # an orthologous alignment should be > 95% coverage
+    OKAY_INDEL_PROPORTION = 0.01 # an orthologous alignment should have < 1% indels
+    LENIENT_BOUNDARY_LENGTH = 1000 # coverage can be lower if the alignment is this close to the contig's edge
+    ##
+    "These statics allow a sequence to be placed at multiple locations that reads can't tell apart"
+    NEAR_PERFECT_IDENTITY = 99.9 # near-ties are only kept if the best alignment is at least this good
+    ALLOWED_COV_DIFF = 1 # this is the difference in coverage between the best and near-tied alignments
+    ALLOWED_IDENT_DIFF = 0.1 # this is the difference in identity between the best and near-tied alignments
+    ##
+    "These statics are for finding placements with unusually low identity compared to others in the same file"
+    OUTLIER_IQR_MULTIPLIER = 3
+    MINIMUM_IQR = 0.5 # prevents overly strict cutoffs when almost all sequences align perfectly
+    ##
+    ROUNDING_TOLERANCE = 1e-9 # e.g., 99.8 + 0.1 is slightly less than 99.9 with floating point numbers
+    
     @staticmethod
-    def process_block(thisBlockData, seqLenDict, binCollection, queryPrefix):
+    def is_good_alignment(dataDict, seqLenDict):
         '''
-        Decides whether any of the GMAP alignments for this gene ("block") are
-        good enough to be added to the bin collection. Called by the task()
-        method of this class.
-
-        Note that this function uses a lot of static parameters which have been
-        hand tuned to work well based on test data. However, this represents
-        a potential area for improvement in the future, as these parameters
-        may not be as optimal as possible.
-
+        Determines if an alignment has enough coverage and few enough indels to be binned.
+        
         Parameters:
-            thisBlockData -- a list of dictionaries, one for each GMAP alignment
-            seqLenDict -- a dictionary linking sequence IDs (key) to lengths (value).
+            dataDict -- a dictionary describing an alignment as produced by GmapGFF3.
+            seqLenDict -- a dictionary linking contig IDs (key) to lengths (value).
+        Returns:
+            isGoodAlignment -- a boolean indicating if the alignment is good.
+        '''
+        exonLength = sum([ end - start + 1 for start, end in dataDict["exons"] ])
+        if (dataDict["indels"] / exonLength) > GmapBinProcess.OKAY_INDEL_PROPORTION:
+            return False
+        if dataDict["coverage"] >= GmapBinProcess.OKAY_COVERAGE:
+            return True
+        
+        # Apply leniency if the alignment is close to the contig's boundaries
+        """This helps to deal with fragmented genes aligning well to a contig's
+        edge, but the full length model not being binned because its coverage is
+        too low."""
+        alignmentStart = min([ start for start, end in dataDict["exons"] ])
+        alignmentEnd = max([ end for start, end in dataDict["exons"] ])
+        contigLength = seqLenDict[dataDict["contig"]]
+        return (alignmentStart < GmapBinProcess.LENIENT_BOUNDARY_LENGTH) \
+            or (alignmentEnd + GmapBinProcess.LENIENT_BOUNDARY_LENGTH) > contigLength
+    
+    @staticmethod
+    def select_placements(thisBlockData, seqLenDict):
+        '''
+        Decides which of a sequence's alignments ("block") indicate where it belongs in
+        the genome.
+        
+        The best alignment is that with the most matching sequence (coverage * identity). It is
+        found before poor alignments are filtered out, so that a sequence isn't placed at a worse
+        location just because its best location was unsuitable. Alignments that tie with the best
+        are also kept.
+        
+        Near-ties are kept only if the best alignment is near-perfect. When that's the case, the
+        locations must be almost identical to each other, which means that reads can't be
+        uniquely mapped to one or the other and they should be clustered together. This isn't true
+        for sequences that align with lower identity (e.g., to a different species' genome) since
+        their locations could each differ from the sequence in their own way.
+        
+        Parameters:
+            thisBlockData -- a list of dictionaries, one for each alignment of a sequence.
+            seqLenDict -- a dictionary linking contig IDs (key) to lengths (value).
+        Returns:
+            placements -- a list of the dictionaries in thisBlockData that should be binned,
+                          ordered from best to worst; can be empty.
+        '''
+        TOLERANCE = GmapBinProcess.ROUNDING_TOLERANCE
+        
+        def quality(x):
+            return x["coverage"] * x["identity"] / 100
+        
+        ranked = sorted(thisBlockData, key = lambda x: (-quality(x), -x["identity"], x["indels"]))
+        best = ranked[0]
+        allowNearTies = best["identity"] + TOLERANCE >= GmapBinProcess.NEAR_PERFECT_IDENTITY
+        
+        placements = []
+        for dataDict in ranked:
+            isTie = quality(dataDict) + TOLERANCE >= quality(best)
+            isNearTie = allowNearTies \
+                and dataDict["coverage"] + GmapBinProcess.ALLOWED_COV_DIFF + TOLERANCE >= best["coverage"] \
+                and dataDict["identity"] + GmapBinProcess.ALLOWED_IDENT_DIFF + TOLERANCE >= best["identity"]
+            
+            if (isTie or isNearTie) and GmapBinProcess.is_good_alignment(dataDict, seqLenDict):
+                placements.append(dataDict)
+        return placements
+    
+    @staticmethod
+    def get_identity_cutoff(identities):
+        '''
+        Learns the lowest identity that's normal when aligning these sequences to this genome. A
+        sequence with a lower identity probably comes from a gene that is missing in the genome, and
+        has aligned to a relative of that gene instead.
+        
+        Parameters:
+            identities -- a list of floats giving the identity of each sequence's best placement.
+        Returns:
+            cutoff -- a float of the identity below which a placement is an outlier.
+        '''
+        if len(identities) == 0:
+            return 0
+        identities = sorted(identities)
+        q1 = identities[len(identities) // 4]
+        q3 = identities[(3 * len(identities)) // 4]
+        iqr = max(q3 - q1, GmapBinProcess.MINIMUM_IQR)
+        return q1 - (GmapBinProcess.OUTLIER_IQR_MULTIPLIER * iqr)
+    
+    @staticmethod
+    def get_join_cutoff(identitiesPerFile):
+        '''
+        Learns how similar a sequence should be to a placed sequence to be considered the same
+        gene, for use with sequences that could not be placed in any genome.
+        
+        Sequences align near-perfectly to the genome they come from, which says nothing about how
+        much genes differ between species. Hence, only files that were aligned to a different
+        genome are considered, if there are any.
+        
+        Parameters:
+            identitiesPerFile -- a list with one list of floats per alignment file, giving the
+                                 identity of each sequence's best placement.
+        Returns:
+            cutoff -- a float of the lowest identity which is normal for these sequences.
+        '''
+        differentGenome = []
+        for identities in identitiesPerFile:
+            if len(identities) > 0:
+                median = sorted(identities)[len(identities) // 2]
+                if median + GmapBinProcess.ROUNDING_TOLERANCE < GmapBinProcess.NEAR_PERFECT_IDENTITY:
+                    differentGenome.extend(identities)
+        return GmapBinProcess.get_identity_cutoff(differentGenome if differentGenome != [] else [100.0])
+    
+    @staticmethod
+    def bin_placement(dataDict, binCollection, queryPrefix):
+        '''
+        Adds each exon of an alignment into the bin collection.
+        
+        Parameters:
+            dataDict -- a dictionary describing an alignment as produced by GmapGFF3.
             binCollection -- an existing BinCollection object to add sequence keys to
                              as new bins or added into existing bins.
             queryPrefix -- a string indicating the prefix of the sequence file that
                            was aligned, used to form each sequence's key.
         '''
-        
-        # Static behavioural parameters (static for now, may change later)
-        "These statics are for filtering GMAP alignments that are poor quality"
-        OKAY_COVERAGE = 96.5 # an orthologous alignment should be > 95% coverage
-        OKAY_INDEL_PROPORTION = 0.01 # an orthologous alignment should have < 1% indels
-        ##
-        "These statics prevent a gene mapping to multiple locations when it has a clear best"
-        ALLOWED_COV_DIFF = 1 # this is the difference in coverage between the best and second best alignment
-        ALLOWED_IDENT_DIFF = 0.1 # this is the difference in identity between the best and second best alignment
-        ##
-        "This static allows coverage to be lower if the alignment is close to the contig's edge"
-        LENIENT_BOUNDARY_LENGTH = 1000
-        
-        # Sort the data dicts by their quality
-        "Higher coverage -> higher identity -> lower indels"
-        thisBlockData.sort(key = lambda x: (-x["coverage"], -x["identity"], x["indels"]))
-        
-        # Process the data dicts
-        bestCov, bestIdent = None, None
-        for blockDataDict in thisBlockData:
-            # Get alignment statistics
-            coverage, identity = blockDataDict["coverage"], blockDataDict["identity"]
-            exonLength = sum([
-                end - start + 1
-                for start, end in blockDataDict["exons"]
-            ])
-            indelProportion = blockDataDict["indels"] / exonLength
+        for exonStart, exonEnd in dataDict["exons"]:
+            # Create a bin for each exon feature
+            exonBin = Bin(dataDict["contig"], exonStart, exonEnd)
+            exonBin.add((queryPrefix, dataDict["Name"]))
             
-            # Apply leniency if the alignment is close to the contig's boundaries
-            """This helps to deal with fragmented genes aligning well to a contig's
-            edge, but the full length model not being binned because its coverage is
-            too low."""
-            beLenient = False
-            if coverage < OKAY_COVERAGE:
-                contigLength = seqLenDict[blockDataDict["contig"]]
-                alignmentStart = min(min(blockDataDict["exons"]))
-                alignmentEnd = max(max(blockDataDict["exons"]))
-                
-                if (alignmentStart < LENIENT_BOUNDARY_LENGTH) \
-                    or (alignmentEnd + LENIENT_BOUNDARY_LENGTH) > contigLength:
-                    beLenient = True
+            # See if this overlaps an existing bin
+            binOverlap = find_overlapping_bins(binCollection, exonBin)
             
-            # Skip processing if the alignment sucks
-            isGoodAlignment = (True if beLenient else coverage >= OKAY_COVERAGE) \
-                            and indelProportion <= OKAY_INDEL_PROPORTION
-            if not isGoodAlignment:
-                continue
-            
-            # See if this path should be skipped because another better one was processed
-            if bestCov != None:
-                if (coverage + ALLOWED_COV_DIFF) < bestCov \
-                    or (identity + ALLOWED_IDENT_DIFF) < bestIdent:
-                    continue
-            else:
-                bestCov, bestIdent = coverage, identity # set if this is the 'best'
-            
-            # Iteratively handle exon features
-            for exonStart, exonEnd in blockDataDict["exons"]:
-                # Create a bin for each exon feature
-                exonBin = Bin(blockDataDict["contig"], exonStart, exonEnd)
-                exonBin.add((queryPrefix, blockDataDict["Name"]))
-                
-                # See if this overlaps an existing bin
-                binOverlap = find_overlapping_bins(binCollection, exonBin)
-                
-                # Add a new bin, or merge any bins as appropriate
-                add_bin_to_collection(binCollection, binOverlap, exonBin)
+            # Add a new bin, or merge any bins as appropriate
+            add_bin_to_collection(binCollection, binOverlap, exonBin)
     
     def task(self, gmapFiles, binCollection, indexFileName):
         # Load in the lengths index
         seqLenDict = load_sequence_length_index(indexFileName)
         
         # Iterate through GMAP files
+        identitiesPerFile = []
         for queryPrefix, gmapFile in gmapFiles:
-            # Hold onto the GMAP alignments for each gene
-            """GMAP is guaranteed to return alignments for each gene together, but not ordered
-            by quality. We'll sort them by quality and then process them iteratively"""
-            gmapGff3Obj = GmapGFF3(gmapFile)
-            thisBlockID, thisBlockData = None, None
-            for dataDict in gmapGff3Obj:
-                # Handle first iteration
-                if thisBlockID == None:
-                    thisBlockID = dataDict["Name"]
-                    thisBlockData = [dataDict]
-                    continue
-                
-                # Store data if this is from the same sequence
-                if dataDict["Name"] == thisBlockID:
-                    thisBlockData.append(dataDict)
-                # Otherwise, process the block of data
-                else:
-                    GmapBinProcess.process_block(thisBlockData, seqLenDict, binCollection, queryPrefix)
-
-                    # Reset for next iteration
-                    thisBlockID, thisBlockData = dataDict["Name"], [dataDict]
-
-            # Process the last block of data
-            GmapBinProcess.process_block(thisBlockData, seqLenDict, binCollection, queryPrefix)
+            # Find the location(s) where each sequence belongs
+            "Alignments for each sequence are guaranteed to be together, but not ordered by quality"
+            placements, bestIdentities = [], []
+            for _, thisBlockData in groupby(GmapGFF3(gmapFile), key = lambda x: x["Name"]):
+                thisPlacements = GmapBinProcess.select_placements(list(thisBlockData), seqLenDict)
+                if thisPlacements != []:
+                    placements.extend(thisPlacements)
+                    bestIdentities.append(thisPlacements[0]["identity"])
+            identitiesPerFile.append(bestIdentities)
+            
+            # Bin placements that aren't of unusually low identity
+            identityCutoff = GmapBinProcess.get_identity_cutoff(bestIdentities)
+            for dataDict in placements:
+                if dataDict["identity"] >= identityCutoff:
+                    GmapBinProcess.bin_placement(dataDict, binCollection, queryPrefix)
         
-        return binCollection
+        return binCollection, identitiesPerFile
 
 def add_bin_to_collection(binCollection, binOverlap, newBin):
     '''
@@ -308,6 +368,8 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
     Returns:
         collectionList -- a list of BinCollections, each BinCollection containing
                           Bins populated with GMAP alignments.
+        identitiesPerFile -- a list with one list of floats per GMAP file, giving the
+                             identity of each sequence's best placement.
     '''
     # Establish lists for feeding data into threads
     threadData = []
@@ -323,7 +385,7 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
                                     "rerun initialise before attempting to cluster!")
         
         # Get all GMAP files associated with this genome
-        "auto_gmapping() names files as '{queryPrefix}_to_{genomePrefix}_gmap.gff3'"
+        "auto_gmapping() names files as '{queryPrefix}_to_{genomePrefix}_gmap.gff3'; auto_minimapping() is similar"
         thisGmapFiles = [
             [os.path.basename(gmFile).split("_to_")[0], gmFile]
             for gmFile in gmapFiles if f"to_{genomePrefix}_" in gmFile # .ok flags were checked by BINge.py
@@ -336,7 +398,7 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
         threadData.append([thisGmapFiles, thisBinCollection, thisGenomeIndex])
     
     # Start up threads
-    collectionList = []
+    collectionList, identitiesPerFile = [], []
     for i in range(0, len(threadData), threads): # only process n (threads) collections at a time
         processing = []
         for x in range(threads): # begin processing n collections
@@ -350,10 +412,12 @@ def populate_bin_collections(genomesDir, collectionList, gmapFiles,
         
         # Wait on processes to end
         for populateWorkerThread in processing:
-            binCollection = populateWorkerThread.get_result()
+            result = populateWorkerThread.get_result()
             populateWorkerThread.join()
             populateWorkerThread.check_errors()
             
+            binCollection, identities = result
             collectionList.append(binCollection)
+            identitiesPerFile.extend(identities)
         
-    return collectionList
+    return collectionList, identitiesPerFile
