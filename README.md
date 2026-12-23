@@ -97,6 +97,8 @@ The [Performance wiki page](https://github.com/zkstewart/BINge/wiki/Performance)
 ## Choosing an aligner
 As of version 1.3.0, BINge aligns sequences to each genome using minimap2 by default. Previous versions used GMAP, which is still available by specifying `--aligner gmap` during 'initialise'. The two give very similar results for closely related species, and minimap2 is many times faster. You should consider using GMAP if your species are distantly related (e.g., human and mouse), since it aligns more of their genes to each other. Also use GMAP if you want to reproduce or add to results from an older version of BINge.
 
+minimap2 needs about 2 GB of memory plus 6.5 GB for every billion bases in your largest genome. It can use several more for each thread if your sequences have large introns, as is the case for human. BINge will warn you if your computer might not have enough.
+
 Each working directory can only contain the alignments of one program. If you want to try the other aligner, initialise a new directory.
 
 ## Sequences that don't align to a genome

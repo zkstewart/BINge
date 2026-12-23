@@ -14,9 +14,10 @@ from scipy.sparse.csgraph import connected_components
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from modules.validation import validate_cluster_file
+from modules.parsing import open_text_file
 from utilities.evaluate_clustering import validate_cluster_tsv_file, \
     parse_mmseqs_clusters, parse_orthofinder_clusters, parse_sonicparanoid_clusters, \
-    parse_binge_clusters, flip_clusters, open_text_file, check_sequence_counts, \
+    parse_binge_clusters, flip_clusters, check_sequence_counts, \
     score_clusters, warn_if_uninformative, write_scores, print_scores
 
 # Define functions

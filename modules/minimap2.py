@@ -3,6 +3,7 @@ import os, re, sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from validation import touch_ok
 from external import run_program
+from parsing import load_sequence_length_index
 
 class Minimap2:
     '''
@@ -111,6 +112,50 @@ class Minimap2:
         if isEmpty:
             print(f"WARNING: no alignments were found for '{gff3File}'")
 
+def estimate_memory(genomeLength):
+    '''
+    Estimates how much memory minimap2 will use. This is based on measurements for genomes
+    from 0.12 to 1.7 Gb, for which it was accurate within 1 GB. Sequences with very
+    large introns can use several more gigabytes for each thread, which isn't accounted for.
+    
+    Parameters:
+        genomeLength -- an integer for the total length of the genome.
+    Returns:
+        gigabytes -- a float of the estimated memory use.
+    '''
+    return 2 + (6.5 * genomeLength / 1e9)
+
+def warn_if_memory_limited(targetGenomes, availableGB=None):
+    '''
+    Warns the user if aligning to their largest genome is likely to use most of their memory.
+    
+    Parameters:
+        targetGenomes -- a list of TargetGenome objects, to be used as references.
+        availableGB -- (OPTIONAL) a float for how much memory the computer has; will be
+                       found automatically if not specified.
+    '''
+    if availableGB == None:
+        try:
+            availableGB = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+        except (AttributeError, ValueError, OSError): # isn't available on all systems
+            return
+    
+    genomeLengths = {}
+    for genome in targetGenomes:
+        lengthsFile = os.path.join(genome.directory, f"{genome.prefix}.lengths.pkl")
+        if os.path.isfile(lengthsFile):
+            genomeLengths[genome.prefix] = sum(load_sequence_length_index(lengthsFile).values())
+    if genomeLengths == {}:
+        return
+    
+    largest = max(genomeLengths, key=genomeLengths.get)
+    estimate = estimate_memory(genomeLengths[largest])
+    if estimate > (0.7 * availableGB):
+        print(f"WARNING: aligning to '{largest}' ({genomeLengths[largest] / 1e9:.1f} Gb) is expected to need at least " +
+              f"{estimate:.0f} GB of memory, and your computer has {availableGB:.0f} GB. This can increase by several GB per " +
+              "thread if your sequences have large introns. If minimap2 fails, try using fewer --threads, a computer with more " +
+              "memory, or '--aligner gmap'.")
+
 def auto_minimapping(targetGenomes, annotatedGenomes, transcriptomes, mappingDir, minimap2Dir, threads):
     '''
     Uses minimap2 to align all CDS files to all target genomes. Equivalent to auto_gmapping(),
@@ -120,10 +165,14 @@ def auto_minimapping(targetGenomes, annotatedGenomes, transcriptomes, mappingDir
                *annotatedGenomes,
                *transcriptomes]
     
+    hasWarned = False
     for query in queries:
         for genome in targetGenomes:
             outputFileName = os.path.join(mappingDir, f"{query.prefix}_to_{genome.prefix}_minimap2.gff3")
             if not (os.path.exists(outputFileName) and os.path.exists(outputFileName + ".ok")):
+                if not hasWarned:
+                    warn_if_memory_limited(targetGenomes)
+                    hasWarned = True
                 print(f"# Performing minimap2 alignment of '{query.prefix}' to '{genome.prefix}'")
                 Minimap2(query.cds, genome.fasta, minimap2Dir, threads).align(outputFileName)
                 touch_ok(outputFileName)

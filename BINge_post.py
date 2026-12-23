@@ -13,6 +13,7 @@ import numpy as np
 from goatools import obo_parser
 
 from modules.fasta_handling import FastaCollection
+from modules.cli import ParagraphHelpFormatter, run_main
 from modules.salmon import Salmon_DB, Salmon, SalmonQC
 from modules.mmseqs import MM_DB, MMseqs
 from modules.validation import raise_if_outdated, validate_blast_args, validate_salmon_args, validate_filter_args, \
@@ -89,41 +90,43 @@ def get_counts_cutoff_by_percentiles(bingeResults, quantCollection):
         "A value of 1 here means that a later '> 1' check for the variable 'countCutoff' will fail"
         return 1
 
-def determine_if_1x_filter(transcriptCounts, seqIDs, transcriptRecords, readLength, sequenceType="nucleotide"):
+def determine_if_1x_filter(countsDict, transcriptRecords, readLength):
     '''
     Calculates if a cluster should be filtered on the basis of whether it has 1x
-    coverage or not across all samples combined.
+    coverage or not across all samples combined. Reads are often divided between the isoforms
+    and orthologs in a cluster, so coverage is added together for all its sequences.
     
     Parameters:
-        transcriptCounts -- a list containing sublists for each transcript in the
-                            cluster, where sublists contain integer values indicating the
-                            amount of read alignments made to that transcript from each
-                            sample.
-        seqIDs -- a list containing transcript sequence keys i.e., (prefix, seqID) tuples.
-        transcriptRecords -- a pyfaidx.Fasta or FastaCollection which can be indexed to
-                             retrieve all transcripts identified in transcriptIDs.
+        countsDict -- a dictionary where keys are sequence keys i.e., (prefix, seqID) tuples, and
+                      values are lists of numbers indicating the amount of read alignments
+                      made to that sequence from each sample.
+        transcriptRecords -- a FastaCollection which can be indexed to retrieve the CDS of
+                             each sequence.
         readLength -- an integer indicating the average read length from sequencing.
-        sequenceType -- a string in the list ["nucleotide", "protein"] indicating what type
-                        of sequences we are working with.
     Returns:
-        has1x -- a boolean indicating whether this cluster contains a transcript which meets
-                 1x coverage criteria or not.
+        has1x -- a boolean indicating whether this cluster meets 1x coverage criteria or not.
     '''
-    # Get sequence lengths per transcript as nucleotides
-    transcriptLengths = [ len(str(transcriptRecords[sid])) for sid in seqIDs ]
-    transcriptLengths = [ tl * 3 if sequenceType == "protein" else tl for tl in transcriptLengths ]
+    coverage = sum(
+        sum(counts) * readLength / len(transcriptRecords[seqKey])
+        for seqKey, counts in countsDict.items()
+    )
+    return coverage + 1e-9 >= 1
+
+def determine_if_expressed(countsDict, countCutoff):
+    '''
+    Calculates if a cluster has good read alignment. If there are multiple samples, then this must
+    be true for at least two of them.
     
-    # Figure out how many reads would be required for 1x coverage
-    readsNeededFor1x = [ tl / readLength for tl in transcriptLengths ]
-    
-    # Calculate if we've reached this threshold across samples
-    has1x = any(
-    [
-        sum(tc) >= readsNeeded
-        for tc, readsNeeded in zip(transcriptCounts, readsNeededFor1x)
-    ])
-    
-    return has1x
+    Parameters:
+        countsDict -- see determine_if_1x_filter().
+        countCutoff -- a number which the cluster's read count must exceed for a sample.
+    Returns:
+        isExpressed -- a boolean indicating whether this cluster has good read alignment.
+    '''
+    if len(countsDict) == 0:
+        return False
+    sampleCounts = [ sum(counts) for counts in zip(*countsDict.values()) ]
+    return sum( count > countCutoff for count in sampleCounts ) >= min(2, len(sampleCounts))
 
 def concatenate_sequences(sequenceFiles, outputFileName, toExclude=set()):
     '''
@@ -285,17 +288,15 @@ def main():
     filterDescription = """'filter' aims to remove low-quality clusters from a BINge
     clustering analysis on the basis of various biological evidence. These can include
     sequence length, BLAST evidence, read alignment, and reference genome annotations.
-    Unbinned clusters (or all clusters if providing --alsoFilterBinned) will be retained
-    if they contain sequence(s) which meet any of the below criteria:
-    1) sequence comes from a reference GFF3, or
-    2) has a significant BLAST E-value, or
-    3) has read alignment > cut-off value from more than 1 sample (if multiple
-    Salmon files are given), or
-    4) has an ORF >= cut-off length.
+    Unbinned clusters (or all clusters if providing --alsoFilterBinned) are assessed in this order:
     
-    As an example, if filter 2 passes i.e., a sequence in a cluster has a significant
-    BLAST hit, that cluster will NOT be filtered even if its ORF length is less than
-    that cut-off.
+    1) Retained if any sequence comes from a reference GFF3 (--useGFF3).
+    2) Retained if any sequence has a significant BLAST E-value (--useBLAST).
+    3) Removed if all reads combined provide less than 1x coverage (--useSalmon).
+    4) Retained if the number of reads is greater than a cut-off value in at least 2 samples,
+    or in the only sample if there is just one (--useSalmon).
+    5) Retained if any sequence has an ORF >= cut-off length (--length).
+    6) Otherwise, it is removed.
     
     The output is modified BINge cluster TSV file with failing clusters removed. Cluster
     numbers will be consistent with the original unfiltered file.
@@ -331,7 +332,7 @@ def main():
     the MMseqs2 program is used for any sequence similarity searches."""
     
     # Establish main parser
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(formatter_class=ParagraphHelpFormatter)
     
     # Set arguments shared by subparsers
     p.add_argument("-d", dest="workingDirectory",
@@ -342,7 +343,7 @@ def main():
                    version="BINge_post.py {version}".format(version=__version__))
     
     # Establish subparsers
-    subParentParser = argparse.ArgumentParser(description=mainDescription)
+    subParentParser = argparse.ArgumentParser(description=mainDescription, formatter_class=ParagraphHelpFormatter)
     subparsers = subParentParser.add_subparsers(dest="mode",
                                                 required=True)
     subParentParser.add_argument("-v", "--version",
@@ -352,6 +353,7 @@ def main():
     bparser = subparsers.add_parser("blast",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Run MMseqs2 query against a database",
                                     description=blastDescription)
     bparser.set_defaults(func=bmain)
@@ -359,6 +361,7 @@ def main():
     sparser = subparsers.add_parser("salmon",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Run salmon read quantification against sequences",
                                     description=salmonDescription)
     sparser.set_defaults(func=smain)
@@ -366,6 +369,7 @@ def main():
     fparser = subparsers.add_parser("filter",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Run filtering to remove low-quality clusters",
                                     description=filterDescription)
     fparser.set_defaults(func=fmain)
@@ -373,6 +377,7 @@ def main():
     rparser = subparsers.add_parser("representatives",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Pick representative sequences for each cluster",
                                     description=representativesDescription)
     rparser.set_defaults(func=rmain)
@@ -380,6 +385,7 @@ def main():
     dparser = subparsers.add_parser("dge",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Format inputs for downstream DGE analysis",
                                     description=dgeDescription)
     dparser.set_defaults(func=dmain)
@@ -387,6 +393,7 @@ def main():
     aparser = subparsers.add_parser("annotate",
                                     parents=[p],
                                     add_help=False,
+                                    formatter_class=ParagraphHelpFormatter,
                                     help="Produce an annotation table for clusters",
                                     description=annotateDescription)
     aparser.set_defaults(func=amain)
@@ -788,46 +795,30 @@ def fmain(args, locations):
                 if any([ seqID in annotIDs for seqID in seqIDs ]):
                     continue
             
+            # Check 2: Retain if any have a significant E-value
+            if args.useBLAST:
+                if any([ seqID in blastDict for seqID in seqIDs ]): # dict is evalue filtered already
+                    continue
+            
             # Handle read alignment values
             if args.useSalmon:
-                transcriptCounts = [
-                    quantCollection.get_transcript_count(key_to_str(seqID))
+                "Salmon leaves out some sequences e.g., if they are identical to another"
+                countsDict = {
+                    seqID: quantCollection.get_transcript_count(key_to_str(seqID))
                     for seqID in seqIDs
                     if key_to_str(seqID) in quantCollection.quant
-                ]
+                }
                 
-                # Check 2: FILTER if it lacks 1x coverage
-                has1x = determine_if_1x_filter(transcriptCounts, seqIDs,
-                                               transcriptRecords, args.readLength)
-                
-                if not has1x:
+                # Check 3: FILTER if it lacks 1x coverage
+                if not determine_if_1x_filter(countsDict, transcriptRecords, args.readLength):
                     if index == 0:
                         toDropBinned.add(clusterID)
                     else:
                         toDropUnbinned.add(clusterID)
                     continue # since we're filtering, we toDrop it then continue
                 
-                # Check 3: Retain if any have good read alignment in >1 sample
-                if len(quantCollection.samples) > 1:
-                    if any(
-                    [
-                        sum([ countValue > countCutoff for countValue in tc ]) > 1
-                        for tc in transcriptCounts
-                    ]):
-                        continue
-                
-                # Check 3 (alt): Retain if it has good read alignment in the 1 sample
-                else:
-                    if any(
-                    [
-                        tc[0] > countCutoff
-                        for tc in transcriptCounts
-                    ]):
-                        continue
-            
-            # Check 4: Retain if any have a significant E-value
-            if args.useBLAST:
-                if any([ seqID in blastDict for seqID in seqIDs ]): # dict is evalue filtered already
+                # Check 4: Retain if it has good read alignment
+                if determine_if_expressed(countsDict, countCutoff):
                     continue
             
             # Check 5: Retain if the sequence is long enough
@@ -856,7 +847,7 @@ def fmain(args, locations):
     # Print some statistics for the user
     print("# BINge_post.py 'filter' statistics:")
     if args.useSalmon:
-        print(f"> A salmon quant value >= {countCutoff} results in cluster retention")
+        print(f"> Clusters are retained if they have more than {countCutoff} reads in {'at least 2 samples' if len(args.salmonFiles) > 1 else 'the sample'}")
     print(f"> Removed {len(toDropBinned)} binned clusters")
     print(f"> Removed {len(toDropUnbinned)} unbinned clusters")
     print(f"> Result contains {len(bingeResults)} clusters")
@@ -985,7 +976,7 @@ def rmain(args, locations):
                 # Sort our evidence lists in a way where the first value is the best
                 evidenceLists.sort(
                     key = lambda x: (
-                        -x[0], -x[1], -x[2], -x[3]
+                        -x[0], -x[1], -x[2], -x[3], x[4] # sequence key breaks ties consistently
                     )
                 )
                 
@@ -1112,4 +1103,4 @@ def amain(args, locations):
     print("Annotation complete!")
 
 if __name__ == "__main__":
-    main()
+    run_main(main)

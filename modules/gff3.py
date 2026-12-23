@@ -4,7 +4,7 @@ import gc, os, re, sys
 from collections import Counter
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from parsing import read_gz_file
+from parsing import open_text_file, read_gz_file
 from gff3fasta import Sequence
 
 class GFF3Feature:
@@ -972,3 +972,84 @@ class GmapGFF3:
         else:
             raise ValueError(f"'{self.fileLocation}' does not appear to be a valid GFF3 file; is it empty or improperly formatted?")
         yield dataDict
+
+def parse_gff3_gene_clusters(gff3File, noMRNA=False):
+    '''
+    Obtains the 'true' clusters from a GFF3 i.e., the mRNAs which belong to each gene. This
+    gives the same result as walking through the genes of a GFF3Graph object, but it is much
+    faster since it does not need to model any exon, CDS, or UTR features.
+    
+    Parameters:
+        gff3File -- a string indicating the location of the GFF3 file for parsing.
+        noMRNA -- a boolean indicating whether genes that lack mRNA features should
+                  be included as clusters containing just the gene ID.
+    Returns:
+        trueDict -- a dictionary with structure like:
+                    {
+                        'mrnaID1': 0, # number represents the gene cluster
+                        'mrnaID2': 0,
+                        'mrnaID3': 1,
+                        ...
+                    }
+        numGeneClusters -- an integer of the number of gene clusters in the file.
+        numFeatures -- an integer of the number of mRNA (or gene, if noMRNA) features in the file.
+    '''
+    SKIP = {"exon", "cds", "five_prime_utr", "three_prime_utr", "start_codon", "stop_codon", "intron"}
+    
+    genes = {} # geneID : [mrnaIDs]; dict order gives the cluster numbering
+    mrnaParents = {} # mrnaID : [parentIDs]
+    otherIDs = set() # features which could be the parent of an mRNA, but which are not a gene
+    
+    with open_text_file(gff3File) as fileIn:
+        for line in fileIn:
+            # Skip irrelevant lines with minimal processing
+            sl = line.split("\t", maxsplit=3)
+            if len(sl) != 4 or line.startswith("#"):
+                continue
+            ftype = sl[2].lower()
+            if ftype in SKIP:
+                continue
+            
+            # Parse the remaining lines in full
+            sl = line.strip("\r\n\t;'\" ").split("\t")
+            if len(sl) != 9:
+                continue
+            attributes = GFF3Graph.format_attributes(sl[8])
+            
+            if ftype == "gene":
+                geneID = attributes.get("ID", f"gene.{len(genes) + 1}")
+                genes.setdefault(geneID, []) # genes can be split over multiple lines e.g., if trans-spliced
+            elif ftype == "mrna":
+                mrnaID = attributes.get("ID", f"mRNA.{len(mrnaParents) + 1}")
+                if mrnaID in mrnaParents and not "part" in attributes: # likewise, but only if the pieces are numbered
+                    raise DuplicateFeatureError(f"Feature ID '{mrnaID}' occurs more than once in file '{gff3File}'")
+                mrnaParents[mrnaID] = [ x.strip() for x in attributes["Parent"].split(",") ] \
+                    if "Parent" in attributes else []
+            elif "ID" in attributes:
+                otherIDs.add(attributes["ID"])
+    
+    if len(genes) == 0 and len(mrnaParents) == 0:
+        raise ValueError(f"'{gff3File}' does not contain any gene or mRNA features; is it empty or improperly formatted?")
+    numFeatures = len(genes) if noMRNA else len(mrnaParents)
+    
+    # Associate mRNAs to their genes
+    for mrnaID, parentIDs in mrnaParents.items():
+        for parentID in parentIDs:
+            if parentID in genes:
+                genes[parentID].append(mrnaID)
+            elif not parentID in otherIDs and not parentID in mrnaParents:
+                genes[parentID] = [mrnaID] # infer genes which are referred to but do not have their own line
+    
+    # Number the gene clusters
+    trueDict = {}
+    numGeneClusters = 0
+    for geneID, mrnaIDs in genes.items():
+        if len(mrnaIDs) == 0:
+            if not noMRNA:
+                continue
+            mrnaIDs = [geneID]
+        for mrnaID in mrnaIDs:
+            trueDict[mrnaID] = numGeneClusters
+        numGeneClusters += 1
+    
+    return trueDict, numGeneClusters, numFeatures
