@@ -15,6 +15,8 @@ from modules.fasta_handling import txome_to_orfs, FastaCollection
 from modules.identifiers import key_to_str, str_to_key
 from modules.placement import PlacementProcess, GenomePlacements, get_placements
 from modules.overlaps import cluster_by_overlap
+from modules.orthologs import get_placed_genomes, get_cluster_genomes, find_orthologous_clusters, \
+    join_orthologous_clusters
 from modules.clustering import search_binned_sequences, find_unbinned_chimeras, join_unbinned_clusters
 from modules.gmap_handling import GMAP
 from modules.gff3fasta import FASTA
@@ -2216,6 +2218,95 @@ class TestJoinUnbinned(unittest.TestCase):
         self.assertEqual(search_binned_sequences(set(), {0: {("a", "b")}}, None, None, 1, None, None), {})
         self.assertEqual(search_binned_sequences({("a", "b")}, {}, None, None, 1, None, None), {})
         self.assertEqual(join_unbinned_clusters({0: [("a", "b")]}, {}, 90.0), {})
+
+class TestOrthologs(unittest.TestCase):
+    @staticmethod
+    def _mutate(seq, every, offset=0):
+        "Substitutes one in this many amino acids"
+        letters = "ACDEFGHIKLMNPQRSTVWY"
+        return "".join( letters[(letters.index(x) + 7) % 20] if i % every == offset else x for i, x in enumerate(seq) )
+    
+    def test_get_genomes(self):
+        # Arrange
+        placementsList = []
+        for names in [["a", "b"], ["b", "b"], ["c"]]:
+            placements = GenomePlacements()
+            for name in names:
+                placements.add(("annotations1", name), "chr1", "+", [(1, 10)])
+            placements.finalise()
+            placementsList.append(placements)
+        
+        # Act
+        placedGenomes = get_placed_genomes(placementsList)
+        clusterGenomes = get_cluster_genomes({0: {("annotations1", "a"), ("annotations1", "c")}, 5: {("annotations1", "b")},
+                                              6: {("annotations1", "unplaced")}}, placedGenomes)
+        
+        # Assert
+        self.assertEqual({ seqID: x for (_, seqID), x in placedGenomes.items() }, {"a": 0b001, "b": 0b011, "c": 0b100})
+        self.assertEqual(clusterGenomes, {0: 0b101, 5: 0b011, 6: 0})
+    
+    def test_join_orthologous_clusters(self):
+        join = join_orthologous_clusters
+        self.assertEqual(join({0: 1, 1: 2}, {(0, 1): 50}), {1: 0})
+        self.assertEqual(join({0: 1, 1: 1}, {(0, 1): 50}), {}, "Shouldn't join if they were both placed on a genome")
+        self.assertEqual(join({0: 1, 1: 3}, {(0, 1): 50}), {})
+        self.assertEqual(join({0: 1, 1: 2, 2: 4}, {(0, 2): 50, (1, 2): 90}), {1: 0, 2: 0}, "Should follow a chain of joins")
+        self.assertEqual(join({0: 1, 1: 2, 2: 2}, {(0, 1): 50, (0, 2): 90}), {2: 0}, "Should prioritise the most similar")
+        self.assertEqual(join({0: 1, 1: 2, 2: 1}, {(0, 1): 90, (1, 2): 50}), {1: 0},
+                         "Clusters 0 and 2 are on the same genome, and can't be joined through cluster 1")
+        self.assertEqual(join({0: 0, 1: 0, 2: 7}, {(0, 2): 90, (1, 2): 80}), {1: 0, 2: 0}, "Clusters that weren't placed can join any")
+        self.assertEqual(join({}, {}), {})
+    
+    def _find(self, clusters, clusterGenomes, proteins):
+        "clusters have values of (input file, sequence ID) tuples, and proteins has the sequence for each ID"
+        mmseqs = shutil.which("mmseqs")
+        if mmseqs == None:
+            self.skipTest("MMseqs2 is not installed")
+        cleanup_working_directory()
+        fastaFiles = {}
+        for prefix, seqID in sorted(set().union(*clusters.values())):
+            fastaFiles.setdefault(prefix, []).append(f">{seqID}\n{proteins[seqID]}\n")
+        for prefix, entries in fastaFiles.items():
+            with open(os.path.join(workDir, f"{prefix}.aa"), "w") as fileOut:
+                fileOut.write("".join(entries))
+        records = FastaCollection([ os.path.join(workDir, f"{prefix}.aa") for prefix in fastaFiles ])
+        before = set(os.listdir(workDir))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = find_orthologous_clusters(clusters, clusterGenomes, records, os.path.dirname(mmseqs), 1,
+                                               os.path.join(workDir, "mmseqs_tmp"), workDir)
+        self.assertEqual(set(os.listdir(workDir)) - before - {"mmseqs_tmp"}, set(), "Temporary files should be cleaned up")
+        return set(result), output.getvalue().count("searching for orthologs")
+    
+    def test_find_orthologous_clusters(self):
+        # Arrange
+        random.seed(8)
+        gene1, gene2, gene3 = ( "M" + "".join(random.choices("ACDEFGHIKLMNPQRSTVWY", k=300)) for _ in range(3) )
+        proteins = {
+            "human1": gene1, "human1_paralog": self._mutate(gene1, 3), "human2": gene2,
+            "mouse1": self._mutate(gene1, 4), "mouse1_short": gene1[:50], "mouse2": self._mutate(gene2, 4), "mouse3": gene3,
+            "mouse_partial": gene2[:100] + "".join(random.choices("ACDEFGHIKLMNPQRSTVWY", k=300))
+        }
+        h = lambda x: ("annotations1", f"human{x}")
+        m = lambda x: ("annotations2", f"mouse{x}")
+        
+        # Act & Assert
+        clusters = {0: {h("1")}, 1: {h("1_paralog")}, 2: {h("2")}, 3: {m("1"), m("1_short")}, 4: {m("2")}, 5: {m("3")}}
+        apart = {0: 1, 1: 1, 2: 1, 3: 2, 4: 2, 5: 2}
+        self.assertEqual(self._find(clusters, apart, proteins), ({(0, 3), (2, 4)}, 1), "Paralog and unrelated gene should not match")
+        
+        "A sequence which matches only part of another isn't an ortholog"
+        self.assertEqual(self._find({0: {h("2")}, 1: {m("_partial")}}, {0: 1, 1: 2}, proteins)[0], set())
+        
+        "The best match is already in the same cluster"
+        self.assertEqual(self._find({0: {h("1"), m("1")}, 1: {h("1_paralog")}}, {0: 0, 1: 0}, proteins)[0], set())
+        
+        "There's no need to search if clusters are on every genome, unless they match one that is on none"
+        self.assertEqual(self._find(clusters, { x: 3 for x in clusters }, proteins), (set(), 0))
+        self.assertEqual(self._find(clusters, {**{ x: 3 for x in clusters }, 3: 0}, proteins), ({(0, 3)}, 2))
+        
+        "Orthologs can't be found within one file"
+        self.assertEqual(self._find({0: {h("1")}, 1: {h("1_paralog")}}, {0: 0, 1: 0}, proteins), (set(), 0))
 
 class TestBINge_Results(unittest.TestCase):
     def test_parse(self):
